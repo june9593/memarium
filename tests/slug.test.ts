@@ -33,8 +33,8 @@ describe("deriveSlug", () => {
 
 describe("projectSlugFromPath", () => {
   it("extracts basename of cwd", () => {
-    expect(projectSlugFromPath("/home/alice/code/memvc")).toBe("code-memvc");
-    expect(projectSlugFromPath("/home/alice")).toBe("home");
+    expect(projectSlugFromPath("/home/me/code/memvc")).toBe("code-memvc");
+    expect(projectSlugFromPath("/home/me")).toBe("home");
     expect(projectSlugFromPath("/")).toBe("root");
   });
 });

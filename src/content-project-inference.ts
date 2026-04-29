@@ -43,7 +43,7 @@ export interface InferenceResult {
 /**
  * Decode a Claude project-dir name back to its filesystem path prefix.
  *
- *   "-home-alice-code-memvc"  →  "/home/alice/code/memvc"
+ *   "-home-me-code-memvc"  →  "/home/me/code/memvc"
  *
  * Note this is one-way and lossy — Claude itself uses the same encoding so
  * actual hyphens in path components become indistinguishable from `/`.
@@ -82,9 +82,9 @@ export function listKnownProjectRoots(
  * Match an absolute path to a known project root, or fall back to
  * deriving a slug from the path's parent component.
  *
- *   "/home/alice/code/memvc/src/foo.ts"  →  "code-memvc"  (matched)
- *   "/home/alice/code/random/file.ts"    →  "code-random" (no match, slug from parent)
- *   "/etc/hosts"                           →  "etc-hosts"   (still slug; caller can ignore)
+ *   "/home/me/code/memvc/src/foo.ts"  →  "code-memvc"  (matched)
+ *   "/home/me/code/random/file.ts"    →  "code-random" (no match, slug from parent)
+ *   "/etc/hosts"                       →  "etc-hosts"   (still slug; caller can ignore)
  */
 export function pathToProjectSlug(
   absPath: string,
