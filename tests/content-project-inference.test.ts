@@ -9,8 +9,8 @@ import {
 import type { SessionMessage } from "../src/types.js";
 
 const KNOWN_ROOTS = [
-  { path: "/home/u/code/vibebook", slug: "code-vibebook" },
-  { path: "/home/u/chromium/src", slug: "acme-web" },
+  { path: "/home/u/code/vibebook" },
+  { path: "/home/u/chromium/src" },
 ].sort((a, b) => b.path.length - a.path.length);
 
 function toolUseMsg(blocks: { name: string; input: Record<string, unknown> }[]): SessionMessage {
