@@ -89,11 +89,11 @@ describe("adoptPluginDir", () => {
   });
 
   it("adopts a non-git dir full of plugin data into a git repo on the requested branch", async () => {
-    // Simulate the plugin-first dir: book/ + raw_sessions/ present, no .git
+    // Simulate the plugin-first dir: memory/ + raw_sessions/ present, no .git
     const target = join(tmp, "session-repo");
-    mkdirSync(join(target, "book/code-memvc/chronicle"), { recursive: true });
+    mkdirSync(join(target, "memory/semantic/code-memvc"), { recursive: true });
     mkdirSync(join(target, "raw_sessions/claude/code-memvc/2026-05-20"), { recursive: true });
-    writeFileSync(join(target, "book/code-memvc/chronicle/test.md"), "# test\n");
+    writeFileSync(join(target, "memory/semantic/code-memvc/test.md"), "# test\n");
     writeFileSync(
       join(target, "raw_sessions/claude/code-memvc/2026-05-20/sess__abc.jsonl"),
       "{}\n",
@@ -106,7 +106,7 @@ describe("adoptPluginDir", () => {
     expect(existsSync(join(target, ".git"))).toBe(true);
 
     // Plugin files preserved
-    expect(existsSync(join(target, "book/code-memvc/chronicle/test.md"))).toBe(true);
+    expect(existsSync(join(target, "memory/semantic/code-memvc/test.md"))).toBe(true);
     expect(existsSync(join(target, "raw_sessions/claude/code-memvc/2026-05-20/sess__abc.jsonl"))).toBe(true);
 
     // Correct branch ref (unborn until first commit lands, but HEAD is pointed)
