@@ -66,7 +66,7 @@ describe("runSync — extract + raw push only (v0.2: no LLM)", () => {
   beforeEach(() => {
     repo = mkdtempSync(join(tmpdir(), "memvc-repo-"));
     claudeRoot = mkdtempSync(join(tmpdir(), "memarium-test-claude-fixture-"));
-    const proj = join(claudeRoot, "-home-me-code-memvc");
+    const proj = join(claudeRoot, "-home-me-code-demo");
     mkdirSync(proj, { recursive: true });
     cpSync(join(fixturesDir, "claude", "claude-session.jsonl"), join(proj, "abc12345.jsonl"));
     vscodeRoot = mkdtempSync(join(tmpdir(), "memvc-vscode-"));
@@ -176,7 +176,7 @@ describe("runSync — workflow file inheritance from main (P1, 0.8.1)", () => {
     await wg.commit("wipe", ["--allow-empty"]);
 
     claudeRoot = mkdtempSync(join(tmpdir(), "vb-wfsync-claude-"));
-    const proj = join(claudeRoot, "-home-me-code-memvc");
+    const proj = join(claudeRoot, "-home-me-code-demo");
     mkdirSync(proj, { recursive: true });
     cpSync(join(fixturesDir, "claude", "claude-session.jsonl"), join(proj, "abc12345.jsonl"));
     vscodeRoot = mkdtempSync(join(tmpdir(), "vb-wfsync-vscode-"));
@@ -298,7 +298,7 @@ describe("runSync — memory/ staging (0.8.6)", () => {
     await wg.checkoutLocalBranch("memsync-device");
 
     claudeRoot = mkdtempSync(join(tmpdir(), "vb-memsync-claude-"));
-    const proj = join(claudeRoot, "-home-me-code-memvc");
+    const proj = join(claudeRoot, "-home-me-code-demo");
     mkdirSync(proj, { recursive: true });
     cpSync(join(fixturesDir, "claude", "claude-session.jsonl"), join(proj, "abc12345.jsonl"));
     vscodeRoot = mkdtempSync(join(tmpdir(), "vb-memsync-vscode-"));
@@ -426,7 +426,7 @@ describe("runSync — orphan index prune (0.8.4)", () => {
 
   it("removes index entries whose source jsonl is gone AND whose rendered md is gone", async () => {
     // First sync: plant a session, get an index entry written.
-    const proj = join(claudeRoot, "-home-me-code-memvc");
+    const proj = join(claudeRoot, "-home-me-code-demo");
     mkdirSync(proj, { recursive: true });
     cpSync(join(fixturesDir, "claude", "claude-session.jsonl"), join(proj, "abc12345.jsonl"));
     await runSync({ repoPath: repo, claudeRoot, vscodeRoot });
@@ -455,7 +455,7 @@ describe("runSync — orphan index prune (0.8.4)", () => {
     // Common during cross-device aggregation: the source jsonl was on
     // another machine; this clone only has the rendered md. Don't prune
     // those — they're still useful for `resume` consumption.
-    const proj = join(claudeRoot, "-home-me-code-memvc");
+    const proj = join(claudeRoot, "-home-me-code-demo");
     mkdirSync(proj, { recursive: true });
     cpSync(join(fixturesDir, "claude", "claude-session.jsonl"), join(proj, "abc12345.jsonl"));
     await runSync({ repoPath: repo, claudeRoot, vscodeRoot });

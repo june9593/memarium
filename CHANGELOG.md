@@ -99,7 +99,7 @@ compares local refs only, no network. Only runs when a remote is configured.
 ### Project identity from the git remote (P0a)
 
 The project a session/memory belongs to was keyed on `projectSlugFromPath` —
-the **last two path segments** of the cwd (`~/code/memarium` → `code-memvc`). The
+the **last two path segments** of the cwd (`~/code/demo` → `code-demo`). The
 same repo at a different path per machine (`~/work/memvc`, `~/projects/memvc`)
 split into different projects, so raw_sessions folders, memory ids, and book
 never aggregated across devices. This is the foundation for cross-device

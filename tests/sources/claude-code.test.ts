@@ -17,7 +17,7 @@ describe("ClaudeCodeAdapter", () => {
     expect(s.tool).toBe("claude");
     expect(s.sessionId).toBe("abc12345-cbf6-41f0-ab88-5cb425caba57");
     expect(s.shortId).toBe("abc12345");
-    expect(s.project).toBe("code-memvc");
+    expect(s.project).toBe("code-demo");
     expect(s.nameSlug).toBe("Fix-the-auth-bug-in-login-flow");
     expect(s.displayName).toBe("Fix the auth bug in login flow");
     expect(s.messages.length).toBe(2);  // "thanks" (< 10 chars) sanitized away
@@ -36,9 +36,9 @@ describe("ClaudeCodeAdapter — pollution filter", () => {
 
   it("skips top-level project dirs that look like memarium scratch", async () => {
     // Real-looking project dir
-    const realProj = join(claudeRoot, "-home-me-code-memvc");
+    const realProj = join(claudeRoot, "-home-me-code-demo");
     mkdirSync(realProj, { recursive: true });
-    writeFileSync(join(realProj, "session-1.jsonl"), '{"sessionId":"s1","cwd":"/home/me/code/memvc"}\n');
+    writeFileSync(join(realProj, "session-1.jsonl"), '{"sessionId":"s1","cwd":"/home/me/code/demo"}\n');
 
     // Polluted dirs — different shapes
     const polluted1 = join(claudeRoot, "-private-var-folders-zm-x-T-memarium-claude-Abc");
@@ -69,7 +69,7 @@ describe("ClaudeCodeAdapter — pollution filter", () => {
       sourcePaths.push(ds.sourcePath);
     }
     // Real session yielded.
-    expect(sourcePaths.some((p) => p.includes("-home-me-code-memvc"))).toBe(true);
+    expect(sourcePaths.some((p) => p.includes("-home-me-code-demo"))).toBe(true);
     // Legit tmp-rooted developer work also yielded — we only filter memarium's own scratch.
     expect(sourcePaths.some((p) => p.includes("-tmp-experiment"))).toBe(true);
     // No memarium-claude scratch yielded — assertion is on discover() itself,
