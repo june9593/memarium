@@ -52,11 +52,11 @@ memarium list-sessions --since 7d           # Find sessions from this week
 memarium resume <sessionId>                  # Copy jsonl + emit `claude --resume` hint
 ```
 
-If A and B have different home dir layouts (e.g. `/home/bob` vs
-`/home/userB`), tell memarium how to translate paths once:
+If A and B have different home dir layouts (e.g. `/home/alice` vs
+`/home/bob`), tell memarium how to translate paths once:
 
 ```sh
-memarium config --map-path /home/bob=/home/userB
+memarium config --map-path /home/alice=/home/bob
 ```
 
 After that, `memarium resume` rewrites all absolute paths in the jsonl
