@@ -30,39 +30,39 @@ describe("setMapPath", () => {
 
   it("adds a single mapping when pathMap is empty", async () => {
     const { setMapPath } = await import("../../../src/commands/resume/config-pathmap.js");
-    setMapPath("/home/bob=/home/userB");
+    setMapPath("/home/alice=/home/bob");
     const cfg = JSON.parse(readFileSync(join(fakeHome, ".memarium/config.json"), "utf8"));
-    expect(cfg.pathMap).toEqual({ "/home/bob": "/home/userB" });
+    expect(cfg.pathMap).toEqual({ "/home/alice": "/home/bob" });
   });
 
   it("appends to existing pathMap", async () => {
     const { setMapPath } = await import("../../../src/commands/resume/config-pathmap.js");
-    setMapPath("/home/bob=/home/userB");
-    setMapPath("/home/userC=/home/userB");
+    setMapPath("/home/alice=/home/bob");
+    setMapPath("/home/carol=/home/bob");
     const cfg = JSON.parse(readFileSync(join(fakeHome, ".memarium/config.json"), "utf8"));
     expect(cfg.pathMap).toEqual({
-      "/home/bob": "/home/userB",
-      "/home/userC": "/home/userB",
+      "/home/alice": "/home/bob",
+      "/home/carol": "/home/bob",
     });
   });
 
   it("overwrites when source prefix already exists", async () => {
     const { setMapPath } = await import("../../../src/commands/resume/config-pathmap.js");
-    setMapPath("/home/bob=/home/userB");
-    setMapPath("/home/bob=/home/userC");
+    setMapPath("/home/alice=/home/bob");
+    setMapPath("/home/alice=/home/carol");
     const cfg = JSON.parse(readFileSync(join(fakeHome, ".memarium/config.json"), "utf8"));
-    expect(cfg.pathMap).toEqual({ "/home/bob": "/home/userC" });
+    expect(cfg.pathMap).toEqual({ "/home/alice": "/home/carol" });
   });
 
   it("throws on malformed input (no =)", async () => {
     const { setMapPath } = await import("../../../src/commands/resume/config-pathmap.js");
-    expect(() => setMapPath("/home/bob")).toThrow(/expected.*=.*/i);
+    expect(() => setMapPath("/home/alice")).toThrow(/expected.*=.*/i);
   });
 
   it("throws when from or to is empty", async () => {
     const { setMapPath } = await import("../../../src/commands/resume/config-pathmap.js");
-    expect(() => setMapPath("=/home/userB")).toThrow(/empty/i);
-    expect(() => setMapPath("/home/bob=")).toThrow(/empty/i);
+    expect(() => setMapPath("=/home/bob")).toThrow(/empty/i);
+    expect(() => setMapPath("/home/alice=")).toThrow(/empty/i);
   });
 });
 
