@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.15.1 — 2026-08-04
+
+### Refresh the packaged documentation (no behavior change)
+
+- Refreshes the README, CLI examples, and source comments in the npm package.
+  The `config --map-path` example is `/home/alice=/home/bob`.
+- Names the aggregate workflow "memarium aggregate memory" to match its purpose.
+- Also carries the test-only guard added in #35, which locks that CI
+  aggregation passes a memory's `archived` status + `archivedAt`/`archivedReason`
+  through unchanged — the npm-side contract for the plugin's 0.20.0 archival
+  feature. `merge-books.mjs` itself needed no change.
+
+**Nothing executable changed**: no logic, no CLI behavior beyond the one help
+string, no schema. Upgrading is optional unless you care about the shipped
+strings.
+
 ## 0.15.0 — 2026-07-13
 
 ### Drop the book aggregation pass (Phase C2, npm side)
