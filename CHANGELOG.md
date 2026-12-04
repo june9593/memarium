@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.17.7 — 2026-12-04
+
+### Memarium's own output stays out of the rendered spool
+
+- The spool renderer collapses a complete frame of paired
+  `<!-- memarium:<kind>:start|end -->` marker lines (the memarium plugin's
+  SessionStart primer and `recall` output) to `[memarium <kind> omitted]` in
+  text blocks and tool results, before truncation, so a digest cannot re-learn
+  memory from its own recall. Inline, quoted, indented, unpaired or truncated
+  frames are left as they are.
+- Mirrors the plugin's renderer as of memarium-plugin 0.23.0, so both packages
+  render the same Markdown for the same session.
+
 ## 0.17.6 — 2026-09-07
 
 ### Align doctor migration advice with data-preserving cleanup
