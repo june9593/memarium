@@ -671,9 +671,8 @@ Idempotent: running `--encrypt false` on a non-encrypted repo prints
   never triggers CI — and the user sees a fresh `vibebook sync` push
   with no aggregate run.
 
-  Symptom: today's Studio-Mac push (sha `4b807114`, "+67 sessions",
-  2026-05-25 08:41) triggered no CI run because Studio-Mac's tree on
-  remote had no `.github/`. Stale aggregate state on main: 4 days
+  Symptom: a push from a device branch triggered no CI run because that
+  branch had no `.github/` on the remote. Stale aggregate state on main: 4 days
   behind reality, main hadn't received an aggregate commit since
   2026-05-21.
 
@@ -919,8 +918,8 @@ size, so most sessions stay in the inline tier.
 
 ## 0.6.1 — 2026-05-21
 
-Fast follow-up to 0.6.0 covering the gaps exposed by the maintainer's fresh-init
-test on desk-mac: a real bug that blocked auto workflow install, plus
+Fast follow-up to 0.6.0 covering the gaps exposed by a fresh-init
+test on a second machine: a real bug that blocked auto workflow install, plus
 overdue wizard polish.
 
 ### Bug fixes
@@ -1064,7 +1063,7 @@ Existing 0.5.x users:
 
 ## 0.5.2 — 2026-05-20
 
-Dogfood pass on a second machine (desk-mac) exposed six small but real bugs
+Testing on a second machine exposed six bugs
 in 0.5.0 / 0.5.1. All fixed here. No schema changes.
 
 ### Bug fixes

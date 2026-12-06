@@ -24,7 +24,7 @@ export function deviceBranchFromHostname(): string {
 
 /**
  * Heuristic: does the given branch name look like it came from macOS's
- * volatile hostname (mDNS in home wifi, network-assigned-given names on VPN,
+ * volatile hostname (mDNS in home wifi, DHCP-assigned names on VPN,
  * iPhone tethering, etc.)? Used by the init wizard and doctor to nudge users
  * toward a stable physical-label name like "desk-mac" instead of letting their
  * spool grow a new device branch each time they change networks.
