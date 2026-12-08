@@ -1,9 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import chalk from "chalk";
-import { ClaudeCodeAdapter } from "../sources/claude-code.js";
-import { VSCodeCopilotAdapter } from "../sources/vscode-copilot.js";
+import { ClaudeCodeAdapter, defaultClaudeDesktopRoots } from "../sources/claude-code.js";
+import { VSCodeCopilotAdapter, defaultCopilotCliRoot } from "../sources/vscode-copilot.js";
 import { CodexAdapter } from "../sources/codex.js";
+import { AntigravityAdapter, defaultAntigravityRoots } from "../sources/antigravity.js";
 import type { SourceAdapter } from "../sources/base.js";
 import { loadIndex, saveIndex, hasUnchanged, keyFor, upsertEntry } from "../index-store.js";
 import type { IndexEntry, IndexFile } from "../types.js";
@@ -26,8 +27,11 @@ import { INDEX_REL } from "../repo-data-dir.js";
 export interface SyncOptions {
   repoPath: string;
   claudeRoot?: string;
+  claudeDesktopRoots?: string[];
   vscodeRoot?: string;
+  copilotCliRoot?: string | null;
   codexRoot?: string;
+  antigravityRoots?: string[];
   push?: boolean;
   repoUrl?: string;
   deviceBranch?: string;
@@ -83,10 +87,25 @@ Opening repo at ${opts.repoPath}...`));
     console.log(chalk.cyan(`Migrating: renamed legacy ${dataDirMig.from}/ → .memarium/ ${dataDirMig.viaGit ? "(via git mv; staged for next commit)" : "(non-git mode)"}`));
   }
 
+  const hasCustomRoots =
+    opts.claudeRoot !== undefined ||
+    opts.vscodeRoot !== undefined ||
+    opts.codexRoot !== undefined;
+
+  const claudeDesktopRoots =
+    opts.claudeDesktopRoots ?? (hasCustomRoots ? [] : defaultClaudeDesktopRoots());
+  const copilotCliRoot =
+    opts.copilotCliRoot !== undefined
+      ? opts.copilotCliRoot
+      : (hasCustomRoots ? null : defaultCopilotCliRoot());
+  const antigravityRoots =
+    opts.antigravityRoots ?? (hasCustomRoots ? [] : defaultAntigravityRoots());
+
   const adapters: SourceAdapter[] = [
-    new ClaudeCodeAdapter(opts.claudeRoot),
-    new VSCodeCopilotAdapter(opts.vscodeRoot),
+    new ClaudeCodeAdapter(opts.claudeRoot, claudeDesktopRoots),
+    new VSCodeCopilotAdapter(opts.vscodeRoot, copilotCliRoot),
     new CodexAdapter(opts.codexRoot),
+    new AntigravityAdapter(antigravityRoots),
   ];
 
   const idx = loadIndex(opts.repoPath);

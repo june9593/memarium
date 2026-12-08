@@ -47,7 +47,7 @@ export async function run(argv: string[]) {
     });
   program
     .command("sync")
-    .description("Extract sessions from local Claude Code + VS Code Copilot Chat + Codex, commit + push to your device branch. No LLM call. Run /memarium in Claude Code afterward to digest.")
+    .description("Extract sessions from local Claude (CLI + Desktop), Copilot (VS Code + CLI), Codex (CLI + Desktop), and Antigravity (Client + CLI), commit + push to your device branch. No LLM call. Run /memarium in Claude Code afterward to digest.")
     .action(async () => {
       const { syncCmd } = await import("./commands/sync.js");
       await syncCmd();
@@ -92,7 +92,7 @@ export async function run(argv: string[]) {
   program
     .command("list")
     .description("List synced sessions")
-    .option("--tool <name>", "filter by claude|copilot|codex")
+    .option("--tool <name>", "filter by claude|copilot|codex|antigravity")
     .option("--project <name>", "filter by project")
     .action(async (opts: { tool?: Tool; project?: string }) => {
       const { listCmd } = await import("./commands/list.js");

@@ -728,3 +728,119 @@ describe("runSync — orphan index prune (0.8.4)", () => {
     expect(Object.keys(idx.entries).length).toBe(1);
   });
 });
+
+describe("runSync — Antigravity + Copilot CLI + Claude Desktop multi-source", () => {
+  it("writes sessions from antigravity, copilot CLI, and claude desktop under their tool namespaces", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "memarium-multisource-"));
+    try {
+      const repo = join(sandbox, "repo");
+      const claudeRoot = join(sandbox, "claude-cli");
+      const claudeDesktop = join(sandbox, "claude-desktop");
+      const vscodeRoot = join(sandbox, "vscode");
+      const copilotCli = join(sandbox, "copilot-cli");
+      const codexRoot = join(sandbox, "codex");
+      const agRoot = join(sandbox, "antigravity");
+
+      // 1. Claude Desktop Cowork audit.jsonl
+      const desktopSessDir = join(claudeDesktop, "local-agent-mode-sessions", "org", "prof", "abcd1234");
+      mkdirSync(desktopSessDir, { recursive: true });
+      writeFileSync(
+        join(desktopSessDir, "audit.jsonl"),
+        [
+          JSON.stringify({
+            type: "user",
+            session_id: "abcd1234-1111-4000-8000-000000000001",
+            timestamp: "2026-12-07T01:00:00Z",
+            message: { role: "user", content: "Summarize the cowork session requirements." },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            session_id: "abcd1234-1111-4000-8000-000000000001",
+            timestamp: "2026-12-07T01:00:05Z",
+            message: { role: "assistant", content: [{ type: "text", text: "Here is the summary of cowork requirements." }] },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      // 2. Copilot CLI session-state
+      const cpDir = join(copilotCli, "cp111111-2222-4000-8000-000000000002");
+      mkdirSync(cpDir, { recursive: true });
+      writeFileSync(
+        join(cpDir, "workspace.yaml"),
+        "id: cp111111-2222-4000-8000-000000000002\ncwd: /home/me/code/cp-demo\nclient_name: github/cli\nname: Copilot CLI Sync Test\n",
+      );
+      writeFileSync(
+        join(cpDir, "events.jsonl"),
+        JSON.stringify({
+          type: "user.message",
+          timestamp: "2026-12-07T02:00:00Z",
+          data: { content: "Check copilot cli sync support in memarium." },
+        }) + "\n",
+      );
+
+      // 3. Antigravity transcript
+      const agLogs = join(agRoot, "brain", "ag222222-3333-4000-8000-000000000003", ".system_generated", "logs");
+      mkdirSync(agLogs, { recursive: true });
+      writeFileSync(
+        join(agLogs, "transcript_full.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            source: "USER_EXPLICIT",
+            created_at: "2026-12-07T03:00:00Z",
+            content: "<USER_REQUEST>\nTest Antigravity sync pipeline\n</USER_REQUEST>",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            source: "MODEL",
+            created_at: "2026-12-07T03:00:05Z",
+            content: "Antigravity sync pipeline works.",
+            tool_calls: [{ name: "edit_file", args: { Path: "/home/me/code/ag-demo/src/index.ts" } }],
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const first = await runSync({
+        repoPath: repo,
+        claudeRoot,
+        claudeDesktopRoots: [claudeDesktop],
+        vscodeRoot,
+        copilotCliRoot: copilotCli,
+        codexRoot,
+        antigravityRoots: [agRoot],
+      });
+      expect(first.newCount).toBe(3);
+
+      const idx = loadIndex(repo);
+      expect(Object.keys(idx.entries).sort()).toEqual([
+        "antigravity:ag222222-3333-4000-8000-000000000003",
+        "claude:abcd1234-1111-4000-8000-000000000001",
+        "copilot:cp111111-2222-4000-8000-000000000002",
+      ]);
+
+      const agMd = readFileSync(
+        join(repo, idx.entries["antigravity:ag222222-3333-4000-8000-000000000003"]!.relativePath),
+        "utf8",
+      );
+      expect(agMd).toContain("tool: antigravity");
+      expect(agMd).toContain("/home/me/code/ag-demo/src/index.ts");
+
+      // Idempotent second run
+      const second = await runSync({
+        repoPath: repo,
+        claudeRoot,
+        claudeDesktopRoots: [claudeDesktop],
+        vscodeRoot,
+        copilotCliRoot: copilotCli,
+        codexRoot,
+        antigravityRoots: [agRoot],
+      });
+      expect(second.newCount).toBe(0);
+      expect(second.skippedCount).toBe(3);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+});

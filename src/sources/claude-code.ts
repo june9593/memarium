@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename } from "node:path";
+import { join, basename, dirname } from "node:path";
 import type { SourceAdapter, DiscoveredSession } from "./base.js";
 import type { NormalizedSession, SessionMessage, ContentBlock } from "../types.js";
 import { deriveSlug } from "../slug.js";
@@ -20,42 +20,129 @@ function getRoots(): { path: string }[] {
   return cachedRoots;
 }
 
+export function defaultClaudeDesktopRoots(): string[] {
+  if (process.platform === "darwin") {
+    return [
+      join(homedir(), "Library", "Application Support", "Claude"),
+      join(homedir(), "Library", "Application Support", "Claude-3p"),
+    ];
+  }
+  if (process.platform === "win32") {
+    return [
+      join(homedir(), "AppData", "Roaming", "Claude"),
+      join(homedir(), "AppData", "Roaming", "Claude-3p"),
+    ];
+  }
+  return [
+    join(homedir(), ".config", "Claude"),
+    join(homedir(), ".config", "Claude-3p"),
+  ];
+}
+
 export class ClaudeCodeAdapter implements SourceAdapter {
   readonly name = "claude" as const;
-  constructor(private readonly root: string = join(homedir(), ".claude", "projects")) {}
+  private readonly desktopRoots: string[];
+
+  constructor(
+    private readonly root: string = join(homedir(), ".claude", "projects"),
+    desktopRoots?: string[],
+  ) {
+    // Only auto-scan default Claude Desktop app data directories when no custom
+    // CLI root override was supplied (preserves test isolation when callers
+    // pass a fixture `claudeRoot` without `desktopRoots`).
+    this.desktopRoots = desktopRoots ?? (arguments.length === 0 ? defaultClaudeDesktopRoots() : []);
+  }
 
   async *discover(): AsyncIterable<DiscoveredSession> {
-    if (!existsSync(this.root)) return;
-    const stack: string[] = [this.root];
-    while (stack.length) {
-      const dir = stack.pop()!;
-      let entries;
-      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
-      for (const e of entries) {
-        const p = join(dir, e.name);
-        if (e.isDirectory()) {
-          // Skip our own scratch dirs and system tmpdirs — see isMemariumOrTmpProjectDir.
-          // We only filter at the top level (entries directly under ~/.claude/projects/).
-          if (dir === this.root && isMemariumOrTmpProjectDir(e.name)) continue;
-          // Skip Claude Code's own subagent transcript dirs at any depth.
-          // These appear as ~/.claude/projects/<proj>/<sessionId>/subagents/agent-*.jsonl
-          // and contain agentic prompt boilerplate ("You are implementing Task X")
-          // that pollutes raw_sessions with bogus session titles. They are NOT user
-          // sessions; they are sub-task transcripts spawned by an outer session.
-          if (e.name === "subagents") continue;
-          stack.push(p);
+    const seenSessionIds = new Set<string>();
+
+    if (existsSync(this.root)) {
+      const stack: string[] = [this.root];
+      while (stack.length) {
+        const dir = stack.pop()!;
+        let entries;
+        try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+        for (const e of entries) {
+          const p = join(dir, e.name);
+          if (e.isDirectory()) {
+            // Skip our own scratch dirs and system tmpdirs — see isMemariumOrTmpProjectDir.
+            // We only filter at the top level (entries directly under ~/.claude/projects/).
+            if (dir === this.root && isMemariumOrTmpProjectDir(e.name)) continue;
+            // Skip Claude Code's own subagent transcript dirs at any depth.
+            // These appear as ~/.claude/projects/<proj>/<sessionId>/subagents/agent-*.jsonl
+            // and contain agentic prompt boilerplate ("You are implementing Task X")
+            // that pollutes raw_sessions with bogus session titles. They are NOT user
+            // sessions; they are sub-task transcripts spawned by an outer session.
+            if (e.name === "subagents") continue;
+            stack.push(p);
+          } else if (e.isFile() && e.name.endsWith(".jsonl")) {
+            let st, buf;
+            try {
+              st = statSync(p);
+              buf = readFileSync(p);
+            } catch {
+              continue;
+            }
+            const fileId = basename(p, ".jsonl");
+            seenSessionIds.add(fileId);
+            const sha = createHash("sha256").update(buf).digest("hex");
+            yield {
+              sourcePath: p,
+              sourceMtimeMs: st.mtimeMs,
+              sourceSha256: sha,
+              load: async () => parseClaudeJsonl(p, buf.toString("utf8")),
+            };
+          }
         }
-        else if (e.isFile() && e.name.endsWith(".jsonl")) {
-          const st = statSync(p);
-          const buf = readFileSync(p);
-          const sha = createHash("sha256").update(buf).digest("hex");
-          yield {
-            sourcePath: p,
-            sourceMtimeMs: st.mtimeMs,
-            sourceSha256: sha,
-            load: async () => parseClaudeJsonl(p, buf.toString("utf8")),
-          };
+      }
+    }
+
+    // Claude Desktop Cowork / Local Agent Mode sessions:
+    //   <DesktopRoot>/local-agent-mode-sessions/<org>/<profile>/<shortId>/audit.jsonl
+    // Note: Claude Desktop "Code" sessions already write full transcripts into
+    // `~/.claude/projects/` under their `cliSessionId`, so we deduplicate against
+    // `seenSessionIds` to avoid double-syncing.
+    for (const desktopRoot of this.desktopRoots) {
+      const lamsRoot = join(desktopRoot, "local-agent-mode-sessions");
+      if (!existsSync(lamsRoot)) continue;
+      for (const auditPath of collectDesktopAuditFiles(lamsRoot)) {
+        const meta = readDesktopSessionMeta(auditPath);
+        const candidateIds = [
+          meta?.cliSessionId,
+          stripLocalPrefix(meta?.sessionId),
+        ].filter((v): v is string => Boolean(v));
+        if (candidateIds.some((id) => seenSessionIds.has(id))) continue;
+
+        let st, buf;
+        try {
+          st = statSync(auditPath);
+          buf = readFileSync(auditPath);
+        } catch {
+          continue;
         }
+        if (st.size === 0) continue;
+
+        for (const id of candidateIds) seenSessionIds.add(id);
+        const metaHashInput = meta
+          ? JSON.stringify({
+              id: meta.cliSessionId || meta.sessionId || "",
+              title: meta.title || "",
+              cwd: meta.cwd || "",
+              folders: meta.userSelectedFolders ?? [],
+            })
+          : "";
+        const sha = createHash("sha256")
+          .update(buf)
+          .update("\0")
+          .update(metaHashInput)
+          .update("\0desktop-cowork-v1")
+          .digest("hex");
+        yield {
+          sourcePath: auditPath,
+          sourceMtimeMs: st.mtimeMs,
+          sourceSha256: sha,
+          load: async () => parseClaudeDesktopAuditJsonl(auditPath, buf.toString("utf8"), meta),
+        };
       }
     }
   }
@@ -283,4 +370,206 @@ export function sanitizeMessageText(text: string): string {
   s = s.trim();
   if (s.length < 10) return "";
   return s;
+}
+
+interface ClaudeDesktopSessionMeta {
+  sessionId?: string;
+  cliSessionId?: string;
+  title?: string;
+  cwd?: string;
+  userSelectedFolders?: string[];
+  createdAt?: number;
+  lastActivityAt?: number;
+}
+
+function stripLocalPrefix(id: string | undefined): string {
+  if (!id) return "";
+  return id.startsWith("local_") ? id.slice("local_".length) : id;
+}
+
+function collectDesktopAuditFiles(root: string): string[] {
+  const out: string[] = [];
+  const stack: string[] = [root];
+  while (stack.length) {
+    const dir = stack.pop()!;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name === "skills-plugin" || e.name === "usage-ledger" || e.name === "subagents") continue;
+        stack.push(p);
+      } else if (e.isFile() && e.name === "audit.jsonl") {
+        out.push(p);
+      }
+    }
+  }
+  return out.sort();
+}
+
+function readDesktopSessionMeta(auditPath: string): ClaudeDesktopSessionMeta | null {
+  const sessionDir = dirname(auditPath);
+  const shortDir = basename(sessionDir);
+  const profileDir = dirname(sessionDir);
+  let entries;
+  try {
+    entries = readdirSync(profileDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const match = entries.find(
+    (e) =>
+      e.isFile() &&
+      e.name.endsWith(".json") &&
+      (e.name === `local_${shortDir}.json` || e.name.startsWith(`local_${shortDir}-`)),
+  );
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(join(profileDir, match.name), "utf8"));
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : undefined,
+      cliSessionId: typeof parsed.cliSessionId === "string" ? parsed.cliSessionId : undefined,
+      title: typeof parsed.title === "string" ? parsed.title : undefined,
+      cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
+      userSelectedFolders: Array.isArray(parsed.userSelectedFolders)
+        ? parsed.userSelectedFolders.filter((v: unknown): v is string => typeof v === "string" && v.length > 0)
+        : undefined,
+      createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : undefined,
+      lastActivityAt: typeof parsed.lastActivityAt === "number" ? parsed.lastActivityAt : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function pickDesktopCwd(meta: ClaudeDesktopSessionMeta | null, initCwd: string): string {
+  const candidates = [
+    ...(meta?.userSelectedFolders ?? []),
+    meta?.cwd ?? "",
+    initCwd,
+  ];
+  for (const c of candidates) {
+    if (!c) continue;
+    if (c === "/private/var/empty" || c === "/var/empty") continue;
+    if (c.includes("local-agent-mode-sessions")) continue;
+    return c;
+  }
+  return "";
+}
+
+function usableDesktopTitle(title: string | undefined): string {
+  const t = (title ?? "").trim();
+  if (!t) return "";
+  if (/^(untitled|chat|casual greeting|new chat)$/i.test(t)) return "";
+  return t;
+}
+
+export function parseClaudeDesktopAuditJsonl(
+  sourcePath: string,
+  content: string,
+  meta: ClaudeDesktopSessionMeta | null = null,
+): NormalizedSession {
+  const lines = content.split("\n").filter((l) => l.trim().length > 0);
+  const messages: SessionMessage[] = [];
+  let sessionId = meta?.cliSessionId || stripLocalPrefix(meta?.sessionId) || "";
+  let initCwd = "";
+  let startedAt = "";
+  let endedAt = "";
+
+  // First pass: check whether the audit stream contains CLI-side user messages
+  // (those without `client_platform === "desktop_app"`). Claude Desktop Cowork
+  // logs each prompt twice: once with `client_platform: "desktop_app"` and
+  // again when the embedded CLI replays it. Dropping the desktop echo avoids
+  // duplicating every user turn while falling back safely if a trace only has
+  // desktop_app user rows.
+  const parsedRows: any[] = [];
+  let hasCliUserRows = false;
+  for (const line of lines) {
+    let obj: any;
+    try { obj = JSON.parse(line); } catch { continue; }
+    parsedRows.push(obj);
+    if (obj?.type === "user" && obj?.client_platform !== "desktop_app") {
+      hasCliUserRows = true;
+    }
+  }
+
+  for (const obj of parsedRows) {
+    const sid = typeof obj.session_id === "string"
+      ? obj.session_id
+      : (typeof obj.sessionId === "string" ? obj.sessionId : "");
+    if (sid && !sessionId) sessionId = stripLocalPrefix(sid);
+    if (obj.type === "system" && obj.subtype === "init" && typeof obj.cwd === "string" && !initCwd) {
+      initCwd = obj.cwd;
+    }
+    if (obj.type === "user" || obj.type === "assistant") {
+      if (obj.isMeta === true) continue;
+      if (obj.type === "user" && hasCliUserRows && obj.client_platform === "desktop_app") {
+        continue;
+      }
+      const ts = typeof obj.timestamp === "string"
+        ? obj.timestamp
+        : (typeof obj._audit_timestamp === "string" ? obj._audit_timestamp : undefined);
+      if (ts) { if (!startedAt) startedAt = ts; endedAt = ts; }
+      const { text: rawText, reasoning: rawReasoning, contentBlocks } = extractParts(obj.message);
+      const text = sanitizeMessageText(rawText);
+      const reasoning = sanitizeMessageText(rawReasoning);
+      const hasToolBlocks = contentBlocks.some(
+        (b) => b.type === "tool_use" || b.type === "tool_result",
+      );
+      if (text || reasoning || hasToolBlocks) {
+        const msg: SessionMessage = {
+          role: obj.type === "user" ? "user" : "assistant",
+          text,
+          timestamp: ts,
+          raw: obj,
+          contentBlocks,
+        };
+        if (reasoning) msg.reasoning = reasoning;
+        messages.push(msg);
+      }
+    }
+  }
+
+  if (!startedAt && typeof meta?.createdAt === "number" && Number.isFinite(meta.createdAt)) {
+    startedAt = new Date(meta.createdAt).toISOString();
+  }
+  if (!endedAt && typeof meta?.lastActivityAt === "number" && Number.isFinite(meta.lastActivityAt)) {
+    endedAt = new Date(meta.lastActivityAt).toISOString();
+  }
+
+  const firstUser = messages.find((m) => m.role === "user")?.text ?? "";
+  const titleCandidate = usableDesktopTitle(meta?.title) || firstUser;
+  const { slug, display } = deriveSlug(titleCandidate);
+  const fallbackId = basename(dirname(sourcePath));
+  const finalId = sessionId || fallbackId;
+  const shortId = finalId.slice(0, 8);
+
+  const cwd = pickDesktopCwd(meta, initCwd);
+  const cwdProject = cwd ? cachedProjectSlug(cwd) : "claude-desktop";
+  const inference = inferProjectFromContent(messages, getRoots());
+  const useInferred =
+    inference.inferredProject !== null &&
+    inference.inferredProject !== cwdProject &&
+    inference.confidence >= MIN_CONFIDENCE;
+  const project = useInferred ? inference.inferredProject! : cwdProject;
+
+  const out: NormalizedSession = {
+    tool: "claude",
+    sessionId: finalId,
+    shortId,
+    project,
+    projectRaw: cwd,
+    startedAt: startedAt || new Date(0).toISOString(),
+    endedAt: endedAt || new Date(0).toISOString(),
+    nameSlug: slug,
+    displayName: display,
+    messages,
+    sourcePath,
+  };
+  if (useInferred) {
+    out.projectInferredFrom = "content";
+    out.cwdProject = cwdProject;
+  }
+  return out;
 }

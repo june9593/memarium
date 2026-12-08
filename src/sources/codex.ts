@@ -6,6 +6,7 @@ import type { DiscoveredSession, SourceAdapter } from "./base.js";
 import type { ContentBlock, NormalizedSession, SessionMessage } from "../types.js";
 import { cachedProjectSlug } from "../project-identity.js";
 import { deriveSlug } from "../slug.js";
+import { withSqliteReadOnly, type SqliteRow } from "../sqlite-reader.js";
 
 interface CodexRecord {
   index: number;
@@ -159,6 +160,11 @@ export class CodexAdapter implements SourceAdapter {
         ),
       };
     }
+
+    // Fallback: recover historical Codex CLI / Desktop threads whose rollout
+    // JSONL files have been rotated/pruned from disk but whose structured turns
+    // still live in `state_5.sqlite` + `thread_history_1.sqlite`.
+    yield* discoverCodexSqliteFallback(this.root, new Set(selected.keys()), titleMap);
   }
 }
 
@@ -963,4 +969,395 @@ function emptySession(
     messages: [],
     sourcePath,
   };
+}
+
+interface SqliteCodexThread {
+  id: string;
+  cwd: string;
+  title: string;
+  source: string;
+  originator: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+interface SqliteCodexItemRow {
+  rolloutOrdinal: number;
+  createdAtMs: number;
+  itemType: string;
+  itemJson: string;
+}
+
+function findLatestVersionedSqlite(root: string, prefix: string): string | null {
+  if (!existsSync(root)) return null;
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const re = new RegExp(`^${prefix}_(\\d+)\\.sqlite$`);
+  let best: { ver: number; path: string } | null = null;
+  for (const e of entries) {
+    if (!e.isFile()) continue;
+    const m = re.exec(e.name);
+    if (!m) continue;
+    const ver = Number(m[1]);
+    if (!best || ver > best.ver) {
+      best = { ver, path: join(root, e.name) };
+    }
+  }
+  return best?.path ?? null;
+}
+
+async function* discoverCodexSqliteFallback(
+  root: string,
+  rolloutIds: ReadonlySet<string>,
+  titleMap: ReadonlyMap<string, string>,
+): AsyncIterable<DiscoveredSession> {
+  const statePath = findLatestVersionedSqlite(root, "state");
+  const historyPath = findLatestVersionedSqlite(root, "thread_history");
+  if (!statePath || !historyPath) return;
+
+  const stateResult = await withSqliteReadOnly(statePath, (query) => {
+    const cols = new Set(
+      query("PRAGMA table_info(threads)")
+        .map((r) => stringValue(r.name))
+        .filter(Boolean),
+    );
+    if (!cols.has("id")) return null;
+    const selectCols = [
+      "id",
+      cols.has("cwd") ? "cwd" : "'' AS cwd",
+      cols.has("title") ? "title" : "'' AS title",
+      cols.has("name") ? "name" : "'' AS name",
+      cols.has("source") ? "source" : "'' AS source",
+      cols.has("originator") ? "originator" : "'' AS originator",
+      cols.has("thread_source") ? "thread_source" : "'' AS thread_source",
+      cols.has("created_at") ? "created_at" : "0 AS created_at",
+      cols.has("updated_at") ? "updated_at" : "0 AS updated_at",
+      cols.has("created_at_ms") ? "created_at_ms" : "NULL AS created_at_ms",
+      cols.has("updated_at_ms") ? "updated_at_ms" : "NULL AS updated_at_ms",
+      cols.has("attached_thread_parent_id")
+        ? "attached_thread_parent_id"
+        : "NULL AS attached_thread_parent_id",
+    ];
+    const threads = query(`SELECT ${selectCols.join(", ")} FROM threads`);
+    const childIds = new Set<string>();
+    const hasEdges = query(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges'",
+    ).length > 0;
+    if (hasEdges) {
+      for (const row of query("SELECT child_thread_id FROM thread_spawn_edges")) {
+        const cid = stringValue(row.child_thread_id);
+        if (cid) childIds.add(cid);
+      }
+    }
+    return { threads, childIds };
+  });
+
+  if (!stateResult) return;
+
+  const eligible: SqliteCodexThread[] = [];
+  for (const row of stateResult.threads) {
+    const id = stringValue(row.id);
+    if (!id || rolloutIds.has(id) || stateResult.childIds.has(id)) continue;
+    if (stringValue(row.attached_thread_parent_id)) continue;
+
+    const rawSource = parseMaybeJson(row.source);
+    const rawThreadSource = parseMaybeJson(row.thread_source);
+    const header: CodexHeader = {
+      id,
+      cwd: stringValue(row.cwd),
+      originator: stringValue(row.originator),
+      source: rawSource,
+      threadSource: rawThreadSource,
+    };
+    if (shouldExclude(header)) continue;
+
+    const createdAtMs = pickEpochMs(row.created_at_ms, row.created_at);
+    const updatedAtMs = pickEpochMs(row.updated_at_ms, row.updated_at) || createdAtMs;
+    const title = usableTitle(stringValue(row.name)) || usableTitle(stringValue(row.title));
+    eligible.push({
+      id,
+      cwd: header.cwd,
+      title,
+      source: stringValue(row.source),
+      originator: header.originator,
+      createdAtMs,
+      updatedAtMs,
+    });
+  }
+
+  if (eligible.length === 0) return;
+
+  const itemsByThread = await withSqliteReadOnly(historyPath, (query) => {
+    const map = new Map<string, SqliteCodexItemRow[]>();
+    const hasItems = query(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='thread_items'",
+    ).length > 0;
+    if (!hasItems) return map;
+    const stmtSql =
+      "SELECT rollout_ordinal, created_at_ms, item_type, item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC, created_at_ms ASC";
+    for (const thread of eligible) {
+      const rows = query(stmtSql, [thread.id]);
+      if (rows.length === 0) continue;
+      map.set(
+        thread.id,
+        rows.map((r: SqliteRow) => ({
+          rolloutOrdinal: Number(r.rollout_ordinal ?? 0),
+          createdAtMs: Number(r.created_at_ms ?? 0),
+          itemType: stringValue(r.item_type),
+          itemJson: stringValue(r.item_json),
+        })),
+      );
+    }
+    return map;
+  });
+
+  if (!itemsByThread) return;
+
+  const fallbackFileMtime = sourceMtime(historyPath);
+  for (const thread of eligible.sort((a, b) => a.id.localeCompare(b.id))) {
+    const rows = itemsByThread.get(thread.id);
+    if (!rows || rows.length === 0) continue;
+
+    const indexedTitle = usableTitle(titleMap.get(thread.id) ?? "") || thread.title;
+    const hasher = createHash("sha256")
+      .update("codex-sqlite-v1\0")
+      .update(thread.id)
+      .update("\0")
+      .update(thread.cwd)
+      .update("\0")
+      .update(indexedTitle);
+    for (const row of rows) {
+      hasher.update("\0").update(row.itemJson);
+    }
+    const sha = hasher.digest("hex");
+    const mtimeMs = thread.updatedAtMs > 0 ? thread.updatedAtMs : fallbackFileMtime;
+
+    yield {
+      sourcePath: historyPath,
+      sourceMtimeMs: mtimeMs,
+      sourceSha256: sha,
+      load: async () => parseCodexSqliteThread(historyPath, thread, rows, indexedTitle),
+    };
+  }
+}
+
+export function parseCodexSqliteThread(
+  sourcePath: string,
+  thread: SqliteCodexThread,
+  rows: SqliteCodexItemRow[],
+  preferredTitle = "",
+): NormalizedSession {
+  const messages: SessionMessage[] = [];
+  const timestamps: string[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    let item: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(row.itemJson);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      item = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const itemType = stringValue(item.type) || row.itemType;
+    const ts = row.createdAtMs > 0 && Number.isFinite(row.createdAtMs)
+      ? new Date(row.createdAtMs).toISOString()
+      : undefined;
+    if (ts) timestamps.push(ts);
+    const id = stringValue(item.id) || `codex-sqlite-${i}`;
+
+    if (itemType === "userMessage") {
+      const text = sanitizeCodexText(extractText(item.content));
+      if (!text) continue;
+      messages.push({
+        role: "user",
+        text,
+        timestamp: ts,
+        contentBlocks: [{ type: "text", text }],
+      });
+    } else if (itemType === "agentMessage") {
+      if (item.delivery !== undefined && item.delivery !== null) continue;
+      const text = sanitizeCodexText(stringValue(item.text) || extractText(item.content));
+      if (!text) continue;
+      messages.push({
+        role: "assistant",
+        text,
+        timestamp: ts,
+        contentBlocks: [{ type: "text", text }],
+      });
+    } else if (itemType === "plan") {
+      const text = sanitizeCodexText(stringValue(item.text));
+      if (!text) continue;
+      messages.push({
+        role: "assistant",
+        text,
+        timestamp: ts,
+        contentBlocks: [{ type: "text", text }],
+      });
+    } else if (itemType === "reasoning") {
+      const reasoning = reasoningText(item);
+      if (!reasoning) continue;
+      messages.push({
+        role: "assistant",
+        text: "",
+        reasoning,
+        timestamp: ts,
+        contentBlocks: [{ type: "thinking", thinking: reasoning }],
+      });
+    } else if (itemType === "commandExecution") {
+      const command = Array.isArray(item.command)
+        ? item.command.filter((p): p is string => typeof p === "string")
+        : stringValue(item.command);
+      const input = { cmd: command, cwd: stringValue(item.cwd) };
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name: "exec", input, id }],
+      });
+      const output =
+        item.aggregatedOutput ??
+        item.aggregated_output ??
+        item.formattedOutput ??
+        item.formatted_output ??
+        item.stdout ??
+        item.output;
+      if (output !== undefined && output !== null) {
+        messages.push({
+          role: "tool",
+          text: "",
+          timestamp: ts,
+          contentBlocks: [{ type: "tool_result", content: flattenToolOutput(output), toolUseId: id }],
+        });
+      }
+    } else if (itemType === "fileChange") {
+      const patch = formatFileChangesAsPatch(item.changes);
+      if (!patch) continue;
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name: "apply_patch", input: { patch }, id }],
+      });
+    } else if (itemType === "mcpToolCall") {
+      const server = stringValue(item.server);
+      const tool = stringValue(item.tool) || "tool";
+      const name = server ? `${server}.${tool}` : tool;
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name, input: item.arguments ?? {}, id }],
+      });
+      const output = item.result ?? item.error;
+      if (output !== undefined && output !== null) {
+        messages.push({
+          role: "tool",
+          text: "",
+          timestamp: ts,
+          contentBlocks: [{ type: "tool_result", content: flattenToolOutput(output), toolUseId: id }],
+        });
+      }
+    } else if (itemType === "webSearch") {
+      const input = item.action ?? { query: stringValue(item.query) };
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name: "web_search", input, id }],
+      });
+      if (item.results !== undefined && item.results !== null) {
+        messages.push({
+          role: "tool",
+          text: "",
+          timestamp: ts,
+          contentBlocks: [{ type: "tool_result", content: flattenToolOutput(item.results), toolUseId: id }],
+        });
+      }
+    } else if (itemType === "imageGeneration") {
+      const prompt = stringValue(item.revisedPrompt) || stringValue(item.revised_prompt);
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name: "image_generation", input: prompt ? { prompt } : {}, id }],
+      });
+    } else if (itemType === "imageView") {
+      const path = stringValue(item.path);
+      if (path) {
+        messages.push({
+          role: "assistant",
+          text: "",
+          timestamp: ts,
+          contentBlocks: [{ type: "tool_use", name: "image_view", input: { path }, id }],
+        });
+      }
+    }
+  }
+
+  const shortId = shortCodexId(thread.id);
+  const startedAt =
+    (thread.createdAtMs > 0 ? new Date(thread.createdAtMs).toISOString() : undefined) ??
+    timestamps[0] ??
+    validMtime(thread.updatedAtMs);
+  const endedAt =
+    latestTimestamp(timestamps) ??
+    (thread.updatedAtMs > 0 ? new Date(thread.updatedAtMs).toISOString() : undefined) ??
+    startedAt;
+
+  const firstUser = messages.find((m) => m.role === "user")?.text ?? "";
+  const title = usableTitle(preferredTitle) || usableTitle(thread.title) || firstUser || shortId;
+  const { slug, display } = deriveSlug(title);
+
+  return {
+    tool: "codex",
+    sessionId: thread.id,
+    shortId,
+    project: cachedProjectSlug(thread.cwd),
+    projectRaw: thread.cwd,
+    startedAt,
+    endedAt,
+    nameSlug: slug,
+    displayName: display,
+    messages,
+    sourcePath,
+  };
+}
+
+function formatFileChangesAsPatch(changes: unknown): string {
+  if (!Array.isArray(changes) || changes.length === 0) return "";
+  const lines: string[] = [];
+  for (const ch of changes) {
+    if (!ch || typeof ch !== "object") continue;
+    const row = ch as Record<string, unknown>;
+    const path = stringValue(row.path);
+    if (!path) continue;
+    const kindObj = objectValue(row.kind);
+    const kindType = stringValue(kindObj.type).toLowerCase();
+    const header =
+      kindType === "add" ? `*** Add File: ${path}` :
+      kindType === "delete" ? `*** Delete File: ${path}` :
+      `*** Update File: ${path}`;
+    lines.push(header);
+    const diff = stringValue(row.diff);
+    if (diff) lines.push(diff);
+  }
+  return lines.join("\n");
+}
+
+function pickEpochMs(msVal: unknown, secVal: unknown): number {
+  const ms = Number(msVal);
+  if (Number.isFinite(ms) && ms > 0) return ms;
+  const sec = Number(secVal);
+  if (Number.isFinite(sec) && sec > 0) {
+    // Handle both seconds (10 digits) and milliseconds (13 digits).
+    return sec < 1e11 ? sec * 1000 : sec;
+  }
+  return 0;
 }

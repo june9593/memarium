@@ -1,4 +1,4 @@
-export type Tool = "claude" | "copilot" | "codex";
+export type Tool = "claude" | "copilot" | "codex" | "antigravity";
 
 /** A single rich content block from the source jsonl. Mirrors the
  *  Anthropic API content block shape so renderers can produce markdown
