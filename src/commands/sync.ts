@@ -3,7 +3,7 @@ import { join, resolve, sep } from "node:path";
 import chalk from "chalk";
 import { ClaudeCodeAdapter, defaultClaudeDesktopRoots } from "../sources/claude-code.js";
 import { VSCodeCopilotAdapter, defaultCopilotCliRoot } from "../sources/vscode-copilot.js";
-import { CodexAdapter } from "../sources/codex.js";
+import { CodexAdapter, codexSqliteSourceExists } from "../sources/codex.js";
 import { AntigravityAdapter, defaultAntigravityRoots } from "../sources/antigravity.js";
 import type { SourceAdapter } from "../sources/base.js";
 import { loadIndex, saveIndex, hasUnchanged, keyFor, upsertEntry } from "../index-store.js";
@@ -87,6 +87,24 @@ Opening repo at ${opts.repoPath}...`));
     console.log(chalk.cyan(`Migrating: renamed legacy ${dataDirMig.from}/ → .memarium/ ${dataDirMig.viaGit ? "(via git mv; staged for next commit)" : "(non-git mode)"}`));
   }
 
+  const idx = loadIndex(opts.repoPath);
+
+  // Collect Codex session IDs that were previously rendered from high-fidelity
+  // rollout JSONL files and still have their rendered markdown on disk. Codex
+  // periodically prunes old rollout files while retaining lossy summaries in
+  // thread_history SQLite — passing these IDs prevents SQLite fallback from
+  // degrading already-synced rollout transcripts.
+  const protectedCodexRolloutIds = new Set<string>();
+  for (const entry of Object.values(idx.entries)) {
+    if (
+      entry.tool === "codex" &&
+      entry.sourcePath.endsWith(".jsonl") &&
+      existsSync(join(opts.repoPath, entry.relativePath))
+    ) {
+      protectedCodexRolloutIds.add(entry.sessionId);
+    }
+  }
+
   const hasCustomRoots =
     opts.claudeRoot !== undefined ||
     opts.vscodeRoot !== undefined ||
@@ -104,11 +122,9 @@ Opening repo at ${opts.repoPath}...`));
   const adapters: SourceAdapter[] = [
     new ClaudeCodeAdapter(opts.claudeRoot, claudeDesktopRoots),
     new VSCodeCopilotAdapter(opts.vscodeRoot, copilotCliRoot),
-    new CodexAdapter(opts.codexRoot),
+    new CodexAdapter(opts.codexRoot, protectedCodexRolloutIds),
     new AntigravityAdapter(antigravityRoots),
   ];
-
-  const idx = loadIndex(opts.repoPath);
 
   let newCount = 0, skippedCount = 0;
   const pathsWritten: string[] = [];
@@ -172,7 +188,11 @@ Opening repo at ${opts.repoPath}...`));
   // also losing the chance to clean up stale aggregated state on main.
   let prunedIndex = 0;
   for (const [key, e] of Object.entries(idx.entries)) {
-    if (!existsSync(e.sourcePath) && !existsSync(join(opts.repoPath, e.relativePath))) {
+    if (existsSync(join(opts.repoPath, e.relativePath))) continue;
+    const sourceStillExists = e.tool === "codex" && e.sourcePath.includes(".sqlite#")
+      ? await codexSqliteSourceExists(e.sourcePath)
+      : existsSync(e.sourcePath);
+    if (!sourceStillExists) {
       delete idx.entries[key];
       prunedIndex++;
     }

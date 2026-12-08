@@ -591,7 +591,7 @@ describe("CodexAdapter — SQLite fallback recovery", () => {
     expect(cli.tool).toBe("codex");
     expect(cli.displayName).toBe("Recovered CLI thread");
     expect(cli.project).toBe("code-cli-demo");
-    expect(cli.sourcePath).toBe(join(root, "thread_history_1.sqlite"));
+    expect(cli.sourcePath).toBe(join(root, "thread_history_1.sqlite") + "#019f0000-0001-7000-8000-000000000001");
     expect(cli.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual([
       "Check context window configuration in CLI.",
     ]);
@@ -604,5 +604,15 @@ describe("CodexAdapter — SQLite fallback recovery", () => {
       name: "apply_patch",
       input: { patch: expect.stringContaining("*** Update File: /home/test/code/cli-demo/src/app.ts") },
     }));
+  });
+
+  it("does not overwrite protected rollout IDs from SQLite when the rollout file is later pruned", async () => {
+    const root = makeRoot();
+    seedCodexSqlite(root);
+    const protectedIds = new Set(["019f0000-0001-7000-8000-000000000001"]);
+    const found = [];
+    for await (const d of new CodexAdapter(root, protectedIds).discover()) found.push(d);
+    const ids = (await Promise.all(found.map((d) => d.load()))).map((s) => s.sessionId);
+    expect(ids).not.toContain("019f0000-0001-7000-8000-000000000001");
   });
 });

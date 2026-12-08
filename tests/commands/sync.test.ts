@@ -827,6 +827,11 @@ describe("runSync — Antigravity + Copilot CLI + Claude Desktop multi-source", 
       expect(agMd).toContain("tool: antigravity");
       expect(agMd).toContain("/home/me/code/ag-demo/src/index.ts");
 
+      // Fallback pseudo-project labels must not pass isRealProjectPath into digest
+      const { isRealProjectPath } = await import("../../src/digest/project-filter.js");
+      expect(isRealProjectPath("claude-desktop")).toBe(false);
+      expect(isRealProjectPath("outside-of-project")).toBe(false);
+
       // Idempotent second run
       const second = await runSync({
         repoPath: repo,
@@ -839,6 +844,75 @@ describe("runSync — Antigravity + Copilot CLI + Claude Desktop multi-source", 
       });
       expect(second.newCount).toBe(0);
       expect(second.skippedCount).toBe(3);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("never overwrites a previously synced Codex rollout render when the rollout is pruned and SQLite still holds the thread", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "memarium-codex-protect-"));
+    try {
+      const { execFileSync } = await import("node:child_process");
+      const repo = join(sandbox, "repo");
+      const claudeRoot = join(sandbox, "claude");
+      const vscodeRoot = join(sandbox, "vscode");
+      const codexRoot = join(sandbox, "codex");
+      const sessDir = join(codexRoot, "sessions", "2026", "09", "01");
+      mkdirSync(sessDir, { recursive: true });
+
+      const threadId = "019f0000-aaaa-7000-8000-111122223333";
+      const rolloutPath = join(sessDir, `rollout-${threadId}.jsonl`);
+      writeFileSync(
+        rolloutPath,
+        [
+          JSON.stringify({
+            timestamp: "2026-09-01T10:00:00Z",
+            type: "session_meta",
+            payload: { id: threadId, cwd: "/home/me/code/demo", originator: "codex-tui", source: "cli" },
+          }),
+          JSON.stringify({
+            timestamp: "2026-09-01T10:00:01Z",
+            type: "event_msg",
+            payload: { type: "user_message", message: "High fidelity rollout prompt" },
+          }),
+          JSON.stringify({
+            timestamp: "2026-09-01T10:00:02Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "High fidelity rollout reply with complete details." },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      // Seed SQLite with a lossy copy of the same thread
+      const esc = (s: string) => `'${s.replace(/'/g, "''")}'`;
+      execFileSync("sqlite3", [
+        join(codexRoot, "state_5.sqlite"),
+        `CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, source TEXT, cwd TEXT, title TEXT, originator TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, attached_thread_parent_id TEXT);
+         INSERT INTO threads VALUES (${esc(threadId)}, ${esc(rolloutPath)}, 1788256800, 1788256810, 'cli', '/home/me/code/demo', 'Lossy SQLite copy', NULL, 1788256800000, 1788256810000, NULL);`,
+      ]);
+      execFileSync("sqlite3", [
+        join(codexRoot, "thread_history_1.sqlite"),
+        `CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT, item_type TEXT);
+         INSERT INTO thread_items VALUES (${esc(threadId)}, 't1', 'u1', 1, 1788256801000, ${esc(JSON.stringify({ type: "userMessage", id: "u1", content: [{ type: "text", text: "Lossy sqlite prompt" }] }))}, 'userMessage');`,
+      ]);
+
+      // First sync: captures high-fidelity rollout
+      const first = await runSync({ repoPath: repo, claudeRoot, vscodeRoot, codexRoot });
+      expect(first.newCount).toBe(1);
+      const beforeEntry = loadIndex(repo).entries[`codex:${threadId}`]!;
+      expect(beforeEntry.sourcePath).toBe(rolloutPath);
+      const beforeMd = readFileSync(join(repo, beforeEntry.relativePath), "utf8");
+      expect(beforeMd).toContain("High fidelity rollout reply with complete details.");
+
+      // Codex prunes rollout file from disk
+      rmSync(rolloutPath);
+
+      // Second sync: SQLite fallback MUST NOT overwrite the existing rollout render
+      const second = await runSync({ repoPath: repo, claudeRoot, vscodeRoot, codexRoot });
+      expect(second.newCount).toBe(0);
+      const afterEntry = loadIndex(repo).entries[`codex:${threadId}`]!;
+      expect(afterEntry.sourcePath).toBe(rolloutPath);
+      expect(readFileSync(join(repo, afterEntry.relativePath), "utf8")).toBe(beforeMd);
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

@@ -85,10 +85,11 @@ describe("AntigravityAdapter", () => {
     expect(extractAntigravityUserText(raw)).toBe("Add Antigravity session sync support");
   });
 
-  it("parses file:// workspace URIs from JSON array", () => {
+  it("parses file:// workspace URIs from JSON array including Windows paths", () => {
     const ws = "/home/dev/projects/my project";
     const json = JSON.stringify([pathToFileURL(ws).href]);
     expect(parseFirstWorkspaceUri(json)).toBe(ws);
+    expect(parseFirstWorkspaceUri(JSON.stringify(["file:///C:/work/dev/repo"]))).toBe("C:\\work\\dev\\repo");
     expect(parseFirstWorkspaceUri("")).toBe("");
   });
 
@@ -236,5 +237,17 @@ describe("AntigravityAdapter", () => {
     expect(found).toHaveLength(1);
     const s = await found[0]!.load();
     expect(s.messages[0]!.text).toBe("newer copy");
+  });
+
+  it("fails closed (yields nothing) when conversation_summaries.db exists but is unreadable", async () => {
+    const root = makeDir("ag-corrupt-db-");
+    writeFileSync(join(root, "conversation_summaries.db"), "not a valid sqlite database");
+    writeTranscript(root, "66666666-ffff-4000-8000-000000000006", [
+      { step_index: 0, type: "USER_INPUT", created_at: "2026-12-08T10:00:00Z", content: "could be a subagent" },
+    ]);
+
+    const found = [];
+    for await (const d of new AntigravityAdapter([root]).discover()) found.push(d);
+    expect(found).toHaveLength(0);
   });
 });

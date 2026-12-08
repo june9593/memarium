@@ -1,5 +1,5 @@
-import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 
 export type SqliteRow = Record<string, unknown>;
 
@@ -11,11 +11,12 @@ type NodeSqliteModule = {
 };
 
 let cachedNodeSqlite: NodeSqliteModule | null | undefined;
+let warnedUnavailable = false;
 
 async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
   if (cachedNodeSqlite !== undefined) return cachedNodeSqlite;
   // Silence Node's ExperimentalWarning for the built-in `node:sqlite` module
-  // during import so `memarium sync` keeps clean CLI output on Node 22-24.
+  // during load so `memarium sync` keeps clean CLI output on Node 22-24.
   const origEmitWarning = process.emitWarning;
   const filteredEmitWarning: typeof process.emitWarning = ((
     warning: string | Error,
@@ -34,12 +35,19 @@ async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
 
   process.emitWarning = filteredEmitWarning;
   try {
-    // Dynamic string keeps TypeScript happy when @types/node predates node:sqlite.
-    const specifier = "node:sqlite";
-    const mod = (await import(/* @vite-ignore */ specifier)) as unknown as NodeSqliteModule;
+    // Prefer `createRequire` so bundlers / Vitest's SSR module runner do not
+    // intercept or fail to resolve Node's built-in `node:sqlite`.
+    const req = createRequire(import.meta.url);
+    const mod = req("node:sqlite") as unknown as NodeSqliteModule;
     cachedNodeSqlite = mod && typeof mod.DatabaseSync === "function" ? mod : null;
   } catch {
-    cachedNodeSqlite = null;
+    try {
+      const specifier = "node:sqlite";
+      const mod = (await import(/* @vite-ignore */ specifier)) as unknown as NodeSqliteModule;
+      cachedNodeSqlite = mod && typeof mod.DatabaseSync === "function" ? mod : null;
+    } catch {
+      cachedNodeSqlite = null;
+    }
   } finally {
     process.emitWarning = origEmitWarning;
   }
@@ -47,103 +55,55 @@ async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
 }
 
 /**
- * Execute a read-only SQLite query and return rows as plain objects.
- *
- * Uses Node's built-in `node:sqlite` (Node 22.5+) when available; falls back
- * to the system `sqlite3 -readonly -json` CLI on older Node versions (e.g. Node 20).
- * Never throws on locked/unreadable databases — returns `null` on failure so
- * callers can gracefully skip SQLite enrichment without aborting sync.
+ * Report whether Node's built-in `node:sqlite` (Node >=22.13 without flags)
+ * is available in this runtime. When unavailable, logs a single-line notice
+ * once per process if `warnIfUnavailable` is set.
  */
-export async function querySqliteReadOnly(
-  dbPath: string,
-  sql: string,
-  params: (string | number | null)[] = [],
-): Promise<SqliteRow[] | null> {
-  if (!existsSync(dbPath)) return null;
-
-  const nodeSqlite = await loadNodeSqlite();
-  if (nodeSqlite) {
-    let db: ReturnType<NodeSqliteModule["DatabaseSync"]["prototype"]["prepare"]> extends never
-      ? never
-      : InstanceType<NodeSqliteModule["DatabaseSync"]> | null = null;
-    try {
-      db = new nodeSqlite.DatabaseSync(dbPath, { readOnly: true });
-      const stmt = db.prepare(sql);
-      const rows = stmt.all(...params);
-      return Array.isArray(rows) ? rows : [];
-    } catch {
-      return null;
-    } finally {
-      try { db?.close(); } catch { /* ignore */ }
-    }
+export async function isNodeSqliteAvailable(warnIfUnavailable = false): Promise<boolean> {
+  const mod = await loadNodeSqlite();
+  if (!mod && warnIfUnavailable && !warnedUnavailable) {
+    warnedUnavailable = true;
+    console.warn(
+      "! node:sqlite is unavailable on this Node runtime (requires Node >=22.13); skipping SQLite-backed session sources.",
+    );
   }
-
-  return queryViaCli(dbPath, interpolateParams(sql, params));
+  return mod !== null;
 }
 
 /**
- * Run multiple read-only queries against a single SQLite database handle when
- * `node:sqlite` is available, avoiding repeated open/close overhead.
+ * Run multiple read-only queries against a single SQLite database handle using
+ * Node's built-in `node:sqlite`. Returns `null` when `node:sqlite` is
+ * unavailable, the file does not exist, or opening/querying fails — callers
+ * must treat `null` as "database unreadable" and fail closed where required.
  */
 export async function withSqliteReadOnly<T>(
   dbPath: string,
   fn: (query: (sql: string, params?: (string | number | null)[]) => SqliteRow[]) => T,
+  opts: { warnIfUnavailable?: boolean } = {},
 ): Promise<T | null> {
   if (!existsSync(dbPath)) return null;
 
   const nodeSqlite = await loadNodeSqlite();
-  if (nodeSqlite) {
-    let db: InstanceType<NodeSqliteModule["DatabaseSync"]> | null = null;
-    try {
-      db = new nodeSqlite.DatabaseSync(dbPath, { readOnly: true });
-      return fn((sql, params = []) => {
-        const rows = db!.prepare(sql).all(...params);
-        return Array.isArray(rows) ? rows : [];
-      });
-    } catch {
-      return null;
-    } finally {
-      try { db?.close(); } catch { /* ignore */ }
+  if (!nodeSqlite) {
+    if (opts.warnIfUnavailable && !warnedUnavailable) {
+      warnedUnavailable = true;
+      console.warn(
+        "! node:sqlite is unavailable on this Node runtime (requires Node >=22.13); skipping SQLite-backed session sources.",
+      );
     }
+    return null;
   }
 
+  let db: InstanceType<NodeSqliteModule["DatabaseSync"]> | null = null;
   try {
+    db = new nodeSqlite.DatabaseSync(dbPath, { readOnly: true });
     return fn((sql, params = []) => {
-      const rows = queryViaCli(dbPath, interpolateParams(sql, params));
-      if (rows === null) throw new Error("sqlite3 CLI query failed");
-      return rows;
+      const rows = db!.prepare(sql).all(...params);
+      return Array.isArray(rows) ? rows : [];
     });
   } catch {
     return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
   }
-}
-
-function queryViaCli(dbPath: string, sql: string): SqliteRow[] | null {
-  try {
-    const res = spawnSync("sqlite3", ["-readonly", "-json", dbPath, sql], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: 15_000,
-    });
-    if (res.status !== 0) return null;
-    const out = (res.stdout ?? "").trim();
-    if (!out) return [];
-    const parsed = JSON.parse(out);
-    return Array.isArray(parsed) ? (parsed as SqliteRow[]) : [];
-  } catch {
-    return null;
-  }
-}
-
-function interpolateParams(sql: string, params: (string | number | null)[]): string {
-  if (params.length === 0) return sql;
-  let idx = 0;
-  return sql.replace(/\?/g, () => {
-    if (idx >= params.length) return "NULL";
-    const val = params[idx++];
-    if (val === null || val === undefined) return "NULL";
-    if (typeof val === "number") return Number.isFinite(val) ? String(val) : "NULL";
-    return `'${String(val).replace(/'/g, "''")}'`;
-  });
 }

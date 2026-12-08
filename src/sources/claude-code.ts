@@ -135,7 +135,7 @@ export class ClaudeCodeAdapter implements SourceAdapter {
           .update(buf)
           .update("\0")
           .update(metaHashInput)
-          .update("\0desktop-cowork-v1")
+          .update("\0desktop-cowork-v2")
           .digest("hex");
         yield {
           sourcePath: auditPath,
@@ -421,7 +421,10 @@ function readDesktopSessionMeta(auditPath: string): ClaudeDesktopSessionMeta | n
     (e) =>
       e.isFile() &&
       e.name.endsWith(".json") &&
-      (e.name === `local_${shortDir}.json` || e.name.startsWith(`local_${shortDir}-`)),
+      (e.name === `${shortDir}.json` ||
+        e.name === `local_${shortDir}.json` ||
+        e.name.startsWith(`local_${shortDir}-`) ||
+        (shortDir.startsWith("local_") && e.name.startsWith(`${shortDir}-`))),
   );
   if (!match) return null;
   try {
@@ -477,20 +480,24 @@ export function parseClaudeDesktopAuditJsonl(
   let startedAt = "";
   let endedAt = "";
 
-  // First pass: check whether the audit stream contains CLI-side user messages
-  // (those without `client_platform === "desktop_app"`). Claude Desktop Cowork
-  // logs each prompt twice: once with `client_platform: "desktop_app"` and
-  // again when the embedded CLI replays it. Dropping the desktop echo avoids
-  // duplicating every user turn while falling back safely if a trace only has
-  // desktop_app user rows.
+  // First pass: collect replayed CLI user messages (`isReplay: true` or
+  // non-desktop user text) so we only suppress the desktop_app echo that
+  // actually has a corresponding CLI replay — queued prompts that never ran
+  // because an earlier turn failed are preserved.
   const parsedRows: any[] = [];
-  let hasCliUserRows = false;
+  const replayedUuids = new Set<string>();
+  const cliUserTexts = new Set<string>();
   for (const line of lines) {
     let obj: any;
     try { obj = JSON.parse(line); } catch { continue; }
     parsedRows.push(obj);
-    if (obj?.type === "user" && obj?.client_platform !== "desktop_app") {
-      hasCliUserRows = true;
+    if (obj?.type === "user" && obj?.client_platform !== "desktop_app" && obj?.isMeta !== true && obj?.isSynthetic !== true) {
+      if (typeof obj.uuid === "string" && obj.uuid && obj.isReplay === true) {
+        replayedUuids.add(obj.uuid);
+      }
+      const { text: raw } = extractParts(obj.message);
+      const norm = raw.trim();
+      if (norm) cliUserTexts.add(norm);
     }
   }
 
@@ -503,9 +510,12 @@ export function parseClaudeDesktopAuditJsonl(
       initCwd = obj.cwd;
     }
     if (obj.type === "user" || obj.type === "assistant") {
-      if (obj.isMeta === true) continue;
-      if (obj.type === "user" && hasCliUserRows && obj.client_platform === "desktop_app") {
-        continue;
+      if (obj.isMeta === true || obj.isSynthetic === true) continue;
+      if (obj.type === "user" && obj.client_platform === "desktop_app") {
+        const uuid = typeof obj.uuid === "string" ? obj.uuid : "";
+        if (uuid && replayedUuids.has(uuid)) continue;
+        const { text: raw } = extractParts(obj.message);
+        if (raw.trim() && cliUserTexts.has(raw.trim())) continue;
       }
       const ts = typeof obj.timestamp === "string"
         ? obj.timestamp
@@ -545,9 +555,14 @@ export function parseClaudeDesktopAuditJsonl(
   const finalId = sessionId || fallbackId;
   const shortId = finalId.slice(0, 8);
 
+  const hasUserSelectedFolder = (meta?.userSelectedFolders?.length ?? 0) > 0;
   const cwd = pickDesktopCwd(meta, initCwd);
   const cwdProject = cwd ? cachedProjectSlug(cwd) : "claude-desktop";
-  const inference = inferProjectFromContent(messages, getRoots());
+  // Respect explicitly selected folders — only run content-based project
+  // inference when no folder was pinned by the user.
+  const inference = hasUserSelectedFolder
+    ? { inferredProject: null, confidence: 0, totalHits: 0, perProject: {} }
+    : inferProjectFromContent(messages, getRoots());
   const useInferred =
     inference.inferredProject !== null &&
     inference.inferredProject !== cwdProject &&

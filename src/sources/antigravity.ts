@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { DiscoveredSession, SourceAdapter } from "./base.js";
 import type { ContentBlock, NormalizedSession, SessionMessage } from "../types.js";
 import { deriveSlug } from "../slug.js";
@@ -13,7 +14,7 @@ import {
   MIN_CONFIDENCE,
 } from "../content-project-inference.js";
 
-const ANTIGRAVITY_FINGERPRINT_VERSION = "antigravity-v1";
+const ANTIGRAVITY_FINGERPRINT_VERSION = "antigravity-v2";
 
 /** Internal Antigravity UI-status tools that carry no coding/domain signal. */
 const NOISE_TOOLS = new Set(["update_focus", "update_steps"]);
@@ -63,9 +64,14 @@ export class AntigravityAdapter implements SourceAdapter {
       const brainRoot = join(root, "brain");
       if (!existsSync(brainRoot)) continue;
 
-      const { summaries, childIds } = await loadAntigravityMetadata(
-        join(root, "conversation_summaries.db"),
-      );
+      const dbPath = join(root, "conversation_summaries.db");
+      const metaLoaded = await loadAntigravityMetadata(dbPath);
+      // Fail closed when conversation_summaries.db exists on disk but could not
+      // be read (e.g. Node <22.13 without node:sqlite or locked/corrupt DB):
+      // without the DB we cannot distinguish subagent conversations from real
+      // user sessions and would leak hundreds of subagents into raw_sessions/.
+      if (metaLoaded === null) continue;
+      const { summaries, childIds } = metaLoaded;
 
       let entries;
       try {
@@ -154,11 +160,15 @@ export class AntigravityAdapter implements SourceAdapter {
 async function loadAntigravityMetadata(dbPath: string): Promise<{
   summaries: Map<string, AntigravitySummaryMeta>;
   childIds: Set<string>;
-}> {
+} | null> {
   const summaries = new Map<string, AntigravitySummaryMeta>();
   const childIds = new Set<string>();
 
-  await withSqliteReadOnly(dbPath, (query) => {
+  if (!existsSync(dbPath)) {
+    return { summaries, childIds };
+  }
+
+  const ok = await withSqliteReadOnly(dbPath, (query) => {
     const tables = new Set(
       query("SELECT name FROM sqlite_master WHERE type='table'").map((r) => str(r.name)),
     );
@@ -202,8 +212,10 @@ async function loadAntigravityMetadata(dbPath: string): Promise<{
         }
       }
     }
-  });
+    return true;
+  }, { warnIfUnavailable: true });
 
+  if (ok === null) return null;
   return { summaries, childIds };
 }
 
@@ -226,12 +238,20 @@ export function parseFirstWorkspaceUri(raw: string): string {
   for (const uri of uris) {
     if (uri.startsWith("file://")) {
       try {
-        return decodeURIComponent(uri.slice("file://".length));
+        // Handle Windows drive URIs (`file:///C:/...`) reliably across platforms.
+        const isWinDrive = /^file:\/\/\/[A-Za-z]:[\\/]/.test(uri);
+        return isWinDrive
+          ? fileURLToPath(uri, { windows: true })
+          : fileURLToPath(uri);
       } catch {
-        return uri.slice("file://".length);
+        try {
+          return decodeURIComponent(uri.slice("file://".length));
+        } catch {
+          return uri.slice("file://".length);
+        }
       }
     }
-    if (uri.startsWith("/")) return uri;
+    if (uri.startsWith("/") || /^[A-Za-z]:[\\/]/.test(uri)) return uri;
   }
   return "";
 }

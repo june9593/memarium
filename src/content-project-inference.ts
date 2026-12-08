@@ -86,13 +86,31 @@ export function listKnownProjectRoots(
  *   "/home/me/code/random/file.ts"    →  slug from parent (no root match)
  *   "/etc/hosts"                       →  null (non-project)
  */
+function isAppInternalDataPath(absPath: string): boolean {
+  const norm = absPath.replace(/\\/g, "/");
+  return (
+    norm.includes("/local-agent-mode-sessions/") ||
+    norm.includes("/.gemini/antigravity/") ||
+    norm.includes("/.gemini/antigravity-cli/") ||
+    norm.includes("/.memarium/") ||
+    norm.includes("/.claude/projects/") ||
+    norm.includes("/.codex/") ||
+    norm.includes("/.copilot/session-state/")
+  );
+}
+
 export function pathToProjectSlug(
   absPath: string,
   roots: { path: string }[],
 ): string | null {
   if (!absPath || !absPath.startsWith("/")) return null;
+  if (isAppInternalDataPath(absPath)) return null;
   for (const r of roots) {
-    if (absPath === r.path || absPath.startsWith(r.path + "/")) return cachedProjectSlug(r.path);
+    if (absPath === r.path || absPath.startsWith(r.path + "/")) {
+      const slug = cachedProjectSlug(r.path);
+      if (slug === "home" || slug === "root") return null;
+      return slug;
+    }
   }
   // Fallback: derive a slug from the directory the touched file lives in.
   const lastSlash = absPath.lastIndexOf("/");

@@ -10,7 +10,7 @@ import { sanitizeMessageText } from "./claude-code.js";
 
 // Re-import unchanged chat files once when the filename/title policy changes.
 const COPILOT_CHAT_FINGERPRINT_VERSION = "custom-title-v1";
-const COPILOT_CLI_FINGERPRINT_VERSION = "copilot-cli-v1";
+const COPILOT_CLI_FINGERPRINT_VERSION = "copilot-cli-v2";
 
 /** Interactive client names observed in `~/.copilot/session-state/<id>/workspace.yaml`.
  *  Sessions with `cwd === "/"` from an unrecognized client (e.g. an automated
@@ -534,11 +534,10 @@ function unquoteYamlScalar(s: string): string {
 export function isAutomatedCopilotCliSession(meta: CopilotCliWorkspaceMeta): boolean {
   const client = meta.clientName.trim().toLowerCase();
   if (!client || INTERACTIVE_COPILOT_CLIENTS.has(client)) return false;
-  // Automated background runners (e.g. sync/cron bots running with `cwd: /`)
-  // generate hundreds of single-turn machine prompts that pollute user sessions.
+  // Automated background runners executing without a real project directory
+  // (`cwd: /` or empty) generate single-turn machine prompts that pollute user sessions.
   const cwd = (meta.gitRoot || meta.cwd).trim();
-  if (cwd === "/" || cwd === "") return true;
-  return client.includes("progress-sync") || client.includes("cron") || client.includes("bot");
+  return cwd === "/" || cwd === "";
 }
 
 export function parseCopilotCliEvents(
@@ -573,6 +572,10 @@ export function parseCopilotCliEvents(
     }
 
     if (t === "user.message") {
+      // Subagent task dispatches appear as user.message rows tagged with a
+      // top-level `agentId` or `data.parentToolCallId`. Skip them so subagent
+      // prompts are never misattributed as human user turns.
+      if (obj?.agentId || obj?.data?.parentToolCallId) continue;
       const raw = typeof obj?.data?.content === "string" ? obj.data.content : "";
       const text = sanitizeMessageText(raw);
       if (text) {
@@ -609,6 +612,9 @@ export function parseCopilotCliEvents(
         let input: unknown = req.arguments ?? {};
         if (typeof input === "string") {
           try { input = JSON.parse(input); } catch { /* keep raw string */ }
+        }
+        if (name === "apply_patch" && typeof input === "string") {
+          input = { patch: input };
         }
         blocks.push({
           type: "tool_use",

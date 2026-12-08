@@ -96,7 +96,13 @@ const RESPONSE_TOOL_OUTPUTS = new Set([
 export class CodexAdapter implements SourceAdapter {
   readonly name = "codex" as const;
 
-  constructor(private readonly root: string = join(homedir(), ".codex")) {}
+  constructor(
+    private readonly root: string = join(homedir(), ".codex"),
+    /** Session IDs already synced from high-fidelity rollout JSONL files.
+     *  SQLite fallback MUST NOT overwrite these when Codex later prunes the
+     *  on-disk rollout file (SQLite history is lossy compared to rollout). */
+    private readonly protectedRolloutIds: ReadonlySet<string> = new Set(),
+  ) {}
 
   async *discover(): AsyncIterable<DiscoveredSession> {
     if (!existsSync(this.root)) return;
@@ -162,9 +168,11 @@ export class CodexAdapter implements SourceAdapter {
     }
 
     // Fallback: recover historical Codex CLI / Desktop threads whose rollout
-    // JSONL files have been rotated/pruned from disk but whose structured turns
-    // still live in `state_5.sqlite` + `thread_history_1.sqlite`.
-    yield* discoverCodexSqliteFallback(this.root, new Set(selected.keys()), titleMap);
+    // JSONL files have been rotated/pruned from disk AND that were never
+    // previously synced from a rollout JSONL (SQLite history is lossy compared
+    // to rollout, so existing rollout-sourced renders must never be overwritten).
+    const skipIds = new Set<string>([...selected.keys(), ...this.protectedRolloutIds]);
+    yield* discoverCodexSqliteFallback(this.root, skipIds, titleMap);
   }
 }
 
@@ -1054,7 +1062,7 @@ async function* discoverCodexSqliteFallback(
       }
     }
     return { threads, childIds };
-  });
+  }, { warnIfUnavailable: true });
 
   if (!stateResult) return;
 
@@ -1100,7 +1108,12 @@ async function* discoverCodexSqliteFallback(
     const stmtSql =
       "SELECT rollout_ordinal, created_at_ms, item_type, item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC, created_at_ms ASC";
     for (const thread of eligible) {
-      const rows = query(stmtSql, [thread.id]);
+      let rows: SqliteRow[];
+      try {
+        rows = query(stmtSql, [thread.id]);
+      } catch {
+        continue;
+      }
       if (rows.length === 0) continue;
       map.set(
         thread.id,
@@ -1124,7 +1137,7 @@ async function* discoverCodexSqliteFallback(
 
     const indexedTitle = usableTitle(titleMap.get(thread.id) ?? "") || thread.title;
     const hasher = createHash("sha256")
-      .update("codex-sqlite-v1\0")
+      .update("codex-sqlite-v2\0")
       .update(thread.id)
       .update("\0")
       .update(thread.cwd)
@@ -1135,14 +1148,43 @@ async function* discoverCodexSqliteFallback(
     }
     const sha = hasher.digest("hex");
     const mtimeMs = thread.updatedAtMs > 0 ? thread.updatedAtMs : fallbackFileMtime;
+    // Tag the per-thread id onto sourcePath (`<db>#<threadId>`) so orphan-index
+    // pruning can tell whether this specific thread still exists in SQLite
+    // rather than treating the shared database file as permanent proof of life.
+    const threadSourcePath = `${historyPath}#${thread.id}`;
 
     yield {
-      sourcePath: historyPath,
+      sourcePath: threadSourcePath,
       sourceMtimeMs: mtimeMs,
       sourceSha256: sha,
-      load: async () => parseCodexSqliteThread(historyPath, thread, rows, indexedTitle),
+      load: async () => parseCodexSqliteThread(threadSourcePath, thread, rows, indexedTitle),
     };
   }
+}
+
+/** Check whether a virtual Codex SQLite `sourcePath` (`<dbPath>#<threadId>`)
+ *  still refers to an existing thread. Returns `true` when the database cannot
+ *  be opened (fail safe against pruning valid entries on transient lock/Node 20). */
+export async function codexSqliteSourceExists(sourcePath: string): Promise<boolean> {
+  const hashIdx = sourcePath.lastIndexOf("#");
+  if (hashIdx < 0) return existsSync(sourcePath);
+  const dbPath = sourcePath.slice(0, hashIdx);
+  const threadId = sourcePath.slice(hashIdx + 1);
+  if (!dbPath || !threadId) return false;
+  if (!existsSync(dbPath)) return false;
+
+  const statePath = findLatestVersionedSqlite(join(dbPath, ".."), "state");
+  if (statePath && existsSync(statePath)) {
+    const found = await withSqliteReadOnly(statePath, (query) => {
+      return query("SELECT 1 AS ok FROM threads WHERE id = ? LIMIT 1", [threadId]).length > 0;
+    });
+    if (found !== null) return found;
+  }
+
+  const foundInHistory = await withSqliteReadOnly(dbPath, (query) => {
+    return query("SELECT 1 AS ok FROM thread_items WHERE thread_id = ? LIMIT 1", [threadId]).length > 0;
+  });
+  return foundInHistory ?? true;
 }
 
 export function parseCodexSqliteThread(

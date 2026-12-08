@@ -292,13 +292,27 @@ describe("VSCodeCopilotAdapter — Copilot CLI (~/.copilot/session-state)", () =
         [
           JSON.stringify({ type: "session.start", timestamp: "2026-12-06T11:22:45.000Z", data: { sessionId: "1111aaaa-2222-4000-8000-000000000001" } }),
           JSON.stringify({ type: "user.message", timestamp: "2026-12-06T11:22:46.000Z", data: { content: "Check why web search API calls spiked today." } }),
+          // Subagent task dispatch tagged with top-level agentId — must NOT become a human User turn
+          JSON.stringify({
+            type: "user.message",
+            agentId: "subagent-1",
+            timestamp: "2026-12-06T11:22:48.000Z",
+            data: { content: "Subagent internal prompt that must be filtered out." },
+          }),
           JSON.stringify({
             type: "assistant.message",
             timestamp: "2026-12-06T11:22:50.000Z",
             data: {
               content: "Let me search for web search usage in the gateway repo.",
               reasoningText: "Need to grep for web_search handlers first.",
-              toolRequests: [{ toolCallId: "call_1", name: "grep", arguments: { pattern: "web_search" } }],
+              toolRequests: [
+                { toolCallId: "call_1", name: "grep", arguments: { pattern: "web_search" } },
+                {
+                  toolCallId: "call_2",
+                  name: "apply_patch",
+                  arguments: "*** Begin Patch\n*** Update File: src/search.ts\n@@\n-old\n+new\n*** End Patch",
+                },
+              ],
             },
           }),
           JSON.stringify({
@@ -320,11 +334,11 @@ describe("VSCodeCopilotAdapter — Copilot CLI (~/.copilot/session-state)", () =
       mkdirSync(botSessDir, { recursive: true });
       writeFileSync(
         join(botSessDir, "workspace.yaml"),
-        "id: 2222bbbb-3333-4000-8000-000000000002\ncwd: /\nclient_name: automated-progress-sync\nname: Automated manifest\n",
+        "id: 2222bbbb-3333-4000-8000-000000000002\ncwd: /\nclient_name: automated-job-runner\nname: Automated manifest\n",
       );
       writeFileSync(
         join(botSessDir, "events.jsonl"),
-        JSON.stringify({ type: "user.message", timestamp: "2026-12-06T12:00:00Z", data: { content: "Extract a fail-closed repository policy manifest." } }) + "\n",
+        JSON.stringify({ type: "user.message", timestamp: "2026-12-06T12:00:00Z", data: { content: "Generate scheduled status report JSON." } }) + "\n",
       );
 
       // 3. Hidden lock directory — must be ignored
@@ -340,9 +354,18 @@ describe("VSCodeCopilotAdapter — Copilot CLI (~/.copilot/session-state)", () =
       expect(s.displayName).toBe("Audit web search usage in gateway");
       expect(s.project).toBe("code-gateway");
       expect(s.messages).toHaveLength(3);
+      expect(s.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual([
+        "Check why web search API calls spiked today.",
+      ]);
       expect(s.messages[1]!.reasoning).toBe("Need to grep for web_search handlers first.");
       const blocks = s.messages.flatMap((m) => m.contentBlocks ?? []);
       expect(blocks).toContainEqual({ type: "tool_use", name: "grep", input: { pattern: "web_search" }, id: "call_1" });
+      expect(blocks).toContainEqual({
+        type: "tool_use",
+        name: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Update File: src/search.ts\n@@\n-old\n+new\n*** End Patch" },
+        id: "call_2",
+      });
       expect(blocks).toContainEqual({ type: "tool_result", content: "src/search.ts:42", toolUseId: "call_1" });
       expect(blocks.some((b) => b.type === "tool_result" && b.content.includes("subagent noise"))).toBe(false);
     } finally {
