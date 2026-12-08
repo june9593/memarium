@@ -86,13 +86,31 @@ export function listKnownProjectRoots(
  *   "/home/me/code/random/file.ts"    →  slug from parent (no root match)
  *   "/etc/hosts"                       →  null (non-project)
  */
+function isAppInternalDataPath(absPath: string): boolean {
+  const norm = absPath.replace(/\\/g, "/");
+  return (
+    norm.includes("/local-agent-mode-sessions/") ||
+    norm.includes("/.gemini/antigravity/") ||
+    norm.includes("/.gemini/antigravity-cli/") ||
+    norm.includes("/.memarium/") ||
+    norm.includes("/.claude/projects/") ||
+    norm.includes("/.codex/") ||
+    norm.includes("/.copilot/session-state/")
+  );
+}
+
 export function pathToProjectSlug(
   absPath: string,
   roots: { path: string }[],
 ): string | null {
   if (!absPath || !absPath.startsWith("/")) return null;
+  if (isAppInternalDataPath(absPath)) return null;
   for (const r of roots) {
-    if (absPath === r.path || absPath.startsWith(r.path + "/")) return cachedProjectSlug(r.path);
+    if (absPath === r.path || absPath.startsWith(r.path + "/")) {
+      const slug = cachedProjectSlug(r.path);
+      if (slug === "home" || slug === "root") return null;
+      return slug;
+    }
   }
   // Fallback: derive a slug from the directory the touched file lives in.
   const lastSlash = absPath.lastIndexOf("/");
@@ -122,20 +140,26 @@ export function extractPathsFromMessages(messages: SessionMessage[]): string[] {
   const out: string[] = [];
   for (const m of messages) {
     const raw = m.raw as { message?: { content?: unknown } } | undefined;
-    const content = raw?.message?.content;
-    if (!Array.isArray(content)) continue;
+    const rawContent = Array.isArray(raw?.message?.content) ? raw.message.content : null;
+    const blocks: unknown[] | null = rawContent ?? (Array.isArray(m.contentBlocks) ? m.contentBlocks : null);
+    if (!blocks) continue;
     const seen = new Set<string>();
-    for (const block of content) {
+    for (const block of blocks) {
       if (!block || typeof block !== "object") continue;
       const b = block as { type?: string; name?: string; input?: Record<string, unknown> };
       if (b.type !== "tool_use") continue;
       const inp = b.input ?? {};
       const name = b.name ?? "";
-      if (name === "Read" || name === "Write" || name === "Edit" || name === "NotebookEdit") {
-        const fp = inp.file_path ?? inp.notebook_path;
+      if (
+        name === "Read" || name === "Write" || name === "Edit" || name === "NotebookEdit" ||
+        name === "read_file" || name === "edit_file" || name === "write_file" ||
+        name === "view_file" || name === "replace_file_content" || name === "write_to_file" ||
+        name === "view" || name === "edit" || name === "create"
+      ) {
+        const fp = inp.file_path ?? inp.notebook_path ?? inp.Path ?? inp.TargetFile ?? inp.AbsolutePath ?? inp.path;
         if (typeof fp === "string" && fp.startsWith("/")) seen.add(fp);
-      } else if (name === "Bash") {
-        const cmd = inp.command;
+      } else if (name === "Bash" || name === "run_command" || name === "bash" || name === "exec" || name === "exec_command") {
+        const cmd = inp.command ?? inp.CommandLine ?? inp.cmd;
         if (typeof cmd === "string") {
           // Greedy match for absolute-path-looking tokens. Stops at whitespace
           // or shell metacharacters; tolerates dots/dashes/underscores.
@@ -147,7 +171,7 @@ export function extractPathsFromMessages(messages: SessionMessage[]): string[] {
             seen.add(p);
           }
         }
-      } else if (name === "Glob" || name === "Grep") {
+      } else if (name === "Glob" || name === "Grep" || name === "grep" || name === "glob") {
         const pat = inp.path ?? inp.pattern;
         if (typeof pat === "string" && pat.startsWith("/")) seen.add(pat);
       }

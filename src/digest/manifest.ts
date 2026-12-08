@@ -21,9 +21,34 @@ const GIT_COMMIT_RE = /\bgit\s+commit\b[^\n]*?-m\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[
 const GIT_COMMIT_HEREDOC_RE = /\bgit\s+commit\b[^\n]*?-m\s+"\$\(cat\s+<<\s*'?(\w+)'?[\r\n]+([\s\S]*?)[\r\n]+\1\s*\)"/;
 const GIT_TAG_RE = /\bgit\s+tag\b(?:[^\n]*?-(?:a|s)\s+)?\s*(v[\w.\-+]+)(?:[^\n]*?-m\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'))?/;
 
-/** Native file tools; Codex apply_patch paths are handled separately. */
-const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
-const SHELL_TOOLS = new Set(["Bash", "exec", "exec_command", "local_shell"]);
+/** Native file tools across Claude Code, Codex, Copilot CLI, and Antigravity;
+ *  Codex apply_patch paths are handled separately. */
+const FILE_TOOLS = new Set([
+  "Read",
+  "Edit",
+  "Write",
+  "MultiEdit",
+  "NotebookEdit",
+  "read_file",
+  "edit_file",
+  "write_file",
+  "view_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write_to_file",
+  "view",
+  "edit",
+  "create",
+]);
+const SHELL_TOOLS = new Set([
+  "Bash",
+  "exec",
+  "exec_command",
+  "local_shell",
+  "run_command",
+  "bash",
+  "powershell",
+]);
 
 /**
  * Extract a mechanical-facts SessionManifest from already-extracted
@@ -98,15 +123,24 @@ export function extractManifest(
 }
 
 function readFilePath(b: Extract<ContentBlock, { type: "tool_use" }>): string | null {
-  const input = b.input as { file_path?: unknown } | null;
+  const input = b.input as {
+    file_path?: unknown;
+    path?: unknown;
+    Path?: unknown;
+    TargetFile?: unknown;
+    AbsolutePath?: unknown;
+  } | null;
   if (!input || typeof input !== "object") return null;
-  return typeof input.file_path === "string" ? input.file_path : null;
+  for (const cand of [input.file_path, input.Path, input.TargetFile, input.AbsolutePath, input.path]) {
+    if (typeof cand === "string" && cand.length > 0) return cand;
+  }
+  return null;
 }
 
 function readShellCommand(b: Extract<ContentBlock, { type: "tool_use" }>): string | null {
-  const input = b.input as { command?: unknown; cmd?: unknown } | null;
+  const input = b.input as { command?: unknown; cmd?: unknown; CommandLine?: unknown } | null;
   if (!input || typeof input !== "object") return null;
-  return commandText(input.command) ?? commandText(input.cmd);
+  return commandText(input.command) ?? commandText(input.cmd) ?? commandText(input.CommandLine);
 }
 
 function commandText(value: unknown): string | null {

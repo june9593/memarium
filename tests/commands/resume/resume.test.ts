@@ -120,6 +120,19 @@ describe("resumeCmd (0.6 — context-as-prompt)", () => {
     ).rejects.toThrow(/cd there first/);
   });
 
+  it("allows resuming workspace-less sessions (empty projectRaw) from the caller's cwd", async () => {
+    const idxPath = join(repoPath, ".memarium/index.json");
+    const idx = JSON.parse(readFileSync(idxPath, "utf8"));
+    const key = Object.keys(idx.entries)[0]!;
+    idx.entries[key].projectRaw = "";
+    writeFileSync(idxPath, JSON.stringify(idx));
+
+    const { resumeCmd } = await import("../../../src/commands/resume/resume.js");
+    const r = await resumeCmd({ idOrPrefix: "abc12345", cwd: fakeHome, print: true });
+    expect(r.expectedCwd).toBe(fakeHome);
+    expect(r.invocation[0]).toBe("claude");
+  });
+
   it("throws when context md missing", async () => {
     rmSync(join(repoPath, "raw_sessions/claude/my-app/2026-05-10/fix__abc12345.md"));
     const { resumeCmd } = await import("../../../src/commands/resume/resume.js");

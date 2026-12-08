@@ -14,7 +14,15 @@
  * the obviously-junk projects out of book/ TOC.
  */
 export function isRealProjectPath(slugOrPath: string): boolean {
-  if (!slugOrPath || slugOrPath === "root" || slugOrPath === "home") return false;
+  if (
+    !slugOrPath ||
+    slugOrPath === "root" ||
+    slugOrPath === "home" ||
+    slugOrPath === "claude-desktop" ||
+    slugOrPath === "outside-of-project"
+  ) {
+    return false;
+  }
   const lower = slugOrPath.toLowerCase();
   if (lower.includes(".worktrees-")) return false;
   if (lower.endsWith(".code-workspace") || lower.endsWith("-workspacestorage")) return false;

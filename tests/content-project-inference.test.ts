@@ -44,6 +44,13 @@ describe("pathToProjectSlug", () => {
     expect(pathToProjectSlug("relative/foo.ts", KNOWN_ROOTS)).toBeNull();
     expect(pathToProjectSlug("", KNOWN_ROOTS)).toBeNull();
   });
+
+  it("rejects app-internal data dirs and pseudo-projects like home/root even when matched by a root prefix", () => {
+    const rootsWithHome = [{ path: "/home/u" }, ...KNOWN_ROOTS];
+    expect(pathToProjectSlug("/home/u/.gemini/antigravity/brain/abc/foo.md", rootsWithHome)).toBeNull();
+    expect(pathToProjectSlug("/home/u/Library/Application Support/Claude/local-agent-mode-sessions/x/outputs/a.txt", rootsWithHome)).toBeNull();
+    expect(pathToProjectSlug("/home/u/notes.txt", rootsWithHome)).toBeNull();
+  });
 });
 
 describe("extractPathsFromMessages", () => {
