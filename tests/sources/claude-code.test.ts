@@ -333,3 +333,166 @@ describe("extractParts via ClaudeCodeAdapter — content blocks", () => {
     rmSync(root, { recursive: true, force: true });
   });
 });
+
+describe("ClaudeCodeAdapter — Claude Desktop Cowork (local-agent-mode-sessions)", () => {
+  it("discovers audit.jsonl, deduplicates desktop_app echo, and attaches metadata", async () => {
+    const cliRoot = mkdtempSync(join(tmpdir(), "memarium-claude-cli-"));
+    const desktopRoot = mkdtempSync(join(tmpdir(), "memarium-claude-desktop-"));
+    const profileDir = join(desktopRoot, "local-agent-mode-sessions", "org1", "prof1");
+    const sessDir = join(profileDir, "aaaa1111");
+    mkdirSync(sessDir, { recursive: true });
+
+    writeFileSync(
+      join(profileDir, "local_aaaa1111-2222-4000-8000-000000000001.json"),
+      JSON.stringify({
+        sessionId: "local_aaaa1111-2222-4000-8000-000000000001",
+        cliSessionId: "bbbb2222-3333-4000-8000-000000000002",
+        title: "Desktop Cowork Research",
+        cwd: join(sessDir, "outputs"),
+        userSelectedFolders: ["/home/me/code/cowork-proj"],
+        createdAt: 1795979918775,
+        lastActivityAt: 1795979933208,
+      }),
+    );
+
+    const auditLines = [
+      JSON.stringify({
+        type: "user",
+        session_id: "aaaa1111-2222-4000-8000-000000000001",
+        client_platform: "desktop_app",
+        timestamp: "2026-11-29T19:18:38.777Z",
+        message: { role: "user", content: "Inspect the authentication middleware carefully." },
+      }),
+      JSON.stringify({
+        type: "system",
+        subtype: "init",
+        cwd: "/private/var/empty",
+        session_id: "bbbb2222-3333-4000-8000-000000000002",
+      }),
+      JSON.stringify({
+        type: "user",
+        session_id: "bbbb2222-3333-4000-8000-000000000002",
+        timestamp: "2026-11-29T19:18:42.030Z",
+        message: { role: "user", content: "Inspect the authentication middleware carefully." },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        session_id: "bbbb2222-3333-4000-8000-000000000002",
+        timestamp: "2026-11-29T19:18:45.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Reviewing middleware chain now." },
+            { type: "text", text: "The authentication middleware validates JWT signatures." },
+          ],
+        },
+      }),
+    ].join("\n") + "\n";
+    writeFileSync(join(sessDir, "audit.jsonl"), auditLines);
+
+    const adapter = new ClaudeCodeAdapter(cliRoot, [desktopRoot]);
+    const found = [];
+    for await (const d of adapter.discover()) found.push(d);
+    expect(found).toHaveLength(1);
+
+    const session = await found[0]!.load();
+    expect(session.tool).toBe("claude");
+    expect(session.sessionId).toBe("bbbb2222-3333-4000-8000-000000000002");
+    expect(session.displayName).toBe("Desktop Cowork Research");
+    expect(session.project).toBe("code-cowork-proj");
+    // Desktop echo dropped — only 1 user message + 1 assistant message
+    expect(session.messages.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(session.messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+    expect(session.messages[1]!.reasoning).toBe("Reviewing middleware chain now.");
+
+    // If the same cliSessionId already exists under ~/.claude/projects, skip desktop duplicate
+    const projDir = join(cliRoot, "-home-me-code-cowork-proj");
+    mkdirSync(projDir, { recursive: true });
+    writeFileSync(
+      join(projDir, "bbbb2222-3333-4000-8000-000000000002.jsonl"),
+      JSON.stringify({
+        type: "user",
+        sessionId: "bbbb2222-3333-4000-8000-000000000002",
+        cwd: "/home/me/code/cowork-proj",
+        timestamp: "2026-11-29T19:18:42.030Z",
+        message: { role: "user", content: "Inspect the authentication middleware carefully." },
+      }) + "\n",
+    );
+    const deduped = [];
+    for await (const d of new ClaudeCodeAdapter(cliRoot, [desktopRoot]).discover()) deduped.push(d);
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0]!.sourcePath).toContain(cliRoot);
+
+    rmSync(cliRoot, { recursive: true, force: true });
+    rmSync(desktopRoot, { recursive: true, force: true });
+  });
+
+  it("filters isSynthetic rows, preserves un-replayed queued desktop prompts, and reads legacy local_<uuid> dir metadata", async () => {
+    const cliRoot = mkdtempSync(join(tmpdir(), "memarium-claude-cli2-"));
+    const desktopRoot = mkdtempSync(join(tmpdir(), "memarium-claude-desktop2-"));
+    const profileDir = join(desktopRoot, "local-agent-mode-sessions", "org1", "prof1");
+    const legacyDir = join(profileDir, "local_cccc3333-4444-4000-8000-000000000003");
+    mkdirSync(legacyDir, { recursive: true });
+
+    writeFileSync(
+      join(profileDir, "local_cccc3333-4444-4000-8000-000000000003.json"),
+      JSON.stringify({
+        sessionId: "local_cccc3333-4444-4000-8000-000000000003",
+        cliSessionId: "dddd4444-5555-4000-8000-000000000004",
+        title: "Legacy Layout Session",
+        userSelectedFolders: ["/home/me/code/legacy-folder"],
+      }),
+    );
+
+    const auditLines = [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-1",
+        session_id: "cccc3333-4444-4000-8000-000000000003",
+        client_platform: "desktop_app",
+        timestamp: "2026-11-29T19:18:38.000Z",
+        message: { role: "user", content: "First prompt that gets replayed by CLI." },
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "u-1",
+        isReplay: true,
+        session_id: "dddd4444-5555-4000-8000-000000000004",
+        timestamp: "2026-11-29T19:18:39.000Z",
+        message: { role: "user", content: "First prompt that gets replayed by CLI." },
+      }),
+      JSON.stringify({
+        type: "user",
+        isSynthetic: true,
+        session_id: "dddd4444-5555-4000-8000-000000000004",
+        timestamp: "2026-11-29T19:18:40.000Z",
+        message: { role: "user", content: "Synthetic runtime injection that must be skipped." },
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "u-2",
+        session_id: "cccc3333-4444-4000-8000-000000000003",
+        client_platform: "desktop_app",
+        timestamp: "2026-11-29T19:18:45.000Z",
+        message: { role: "user", content: "Queued follow-up prompt that was never replayed." },
+      }),
+    ].join("\n") + "\n";
+    writeFileSync(join(legacyDir, "audit.jsonl"), auditLines);
+
+    const found = [];
+    for await (const d of new ClaudeCodeAdapter(cliRoot, [desktopRoot]).discover()) found.push(d);
+    expect(found).toHaveLength(1);
+
+    const session = await found[0]!.load();
+    expect(session.sessionId).toBe("dddd4444-5555-4000-8000-000000000004");
+    expect(session.displayName).toBe("Legacy Layout Session");
+    expect(session.project).toBe("code-legacy-folder");
+    expect(session.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual([
+      "First prompt that gets replayed by CLI.",
+      "Queued follow-up prompt that was never replayed.",
+    ]);
+
+    rmSync(cliRoot, { recursive: true, force: true });
+    rmSync(desktopRoot, { recursive: true, force: true });
+  });
+});

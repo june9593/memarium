@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, existsSync, cpSync, readFileSync, writeFileSync, chmodSync, statSync, rmSync, appendFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -726,5 +727,211 @@ describe("runSync — orphan index prune (0.8.4)", () => {
 
     const idx = loadIndex(repo);
     expect(Object.keys(idx.entries).length).toBe(1);
+  });
+});
+
+const hasNodeSqlite = (() => {
+  try {
+    const mod = createRequire(import.meta.url)("node:sqlite");
+    return typeof mod?.DatabaseSync === "function";
+  } catch {
+    return false;
+  }
+})();
+
+describe("runSync — Antigravity + Copilot CLI + Claude Desktop multi-source", () => {
+  it.skipIf(!hasNodeSqlite)("writes sessions from antigravity, copilot CLI, and claude desktop under their tool namespaces", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "memarium-multisource-"));
+    try {
+      const { execFileSync } = await import("node:child_process");
+      const repo = join(sandbox, "repo");
+      const claudeRoot = join(sandbox, "claude-cli");
+      const claudeDesktop = join(sandbox, "claude-desktop");
+      const vscodeRoot = join(sandbox, "vscode");
+      const copilotCli = join(sandbox, "copilot-cli");
+      const codexRoot = join(sandbox, "codex");
+      const agRoot = join(sandbox, "antigravity");
+
+      // 1. Claude Desktop Cowork audit.jsonl
+      const desktopSessDir = join(claudeDesktop, "local-agent-mode-sessions", "org", "prof", "abcd1234");
+      mkdirSync(desktopSessDir, { recursive: true });
+      writeFileSync(
+        join(desktopSessDir, "audit.jsonl"),
+        [
+          JSON.stringify({
+            type: "user",
+            session_id: "abcd1234-1111-4000-8000-000000000001",
+            timestamp: "2026-12-07T01:00:00Z",
+            message: { role: "user", content: "Summarize the cowork session requirements." },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            session_id: "abcd1234-1111-4000-8000-000000000001",
+            timestamp: "2026-12-07T01:00:05Z",
+            message: { role: "assistant", content: [{ type: "text", text: "Here is the summary of cowork requirements." }] },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      // 2. Copilot CLI session-state
+      const cpDir = join(copilotCli, "cp111111-2222-4000-8000-000000000002");
+      mkdirSync(cpDir, { recursive: true });
+      writeFileSync(
+        join(cpDir, "workspace.yaml"),
+        "id: cp111111-2222-4000-8000-000000000002\ncwd: /home/me/code/cp-demo\nclient_name: github/cli\nname: Copilot CLI Sync Test\n",
+      );
+      writeFileSync(
+        join(cpDir, "events.jsonl"),
+        JSON.stringify({
+          type: "user.message",
+          timestamp: "2026-12-07T02:00:00Z",
+          data: { content: "Check copilot cli sync support in memarium." },
+        }) + "\n",
+      );
+
+      // 3. Antigravity transcript + conversation_summaries.db
+      const agId = "ag222222-3333-4000-8000-000000000003";
+      const agLogs = join(agRoot, "brain", agId, ".system_generated", "logs");
+      mkdirSync(agLogs, { recursive: true });
+      execFileSync("sqlite3", [
+        join(agRoot, "conversation_summaries.db"),
+        `CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', parent_conversation_id TEXT NOT NULL DEFAULT '', nesting_depth INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT '');
+         INSERT INTO conversation_summaries VALUES ('${agId}', '', '', 'outside-of-project', '', 0, '');`,
+      ]);
+      writeFileSync(
+        join(agLogs, "transcript_full.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            source: "USER_EXPLICIT",
+            created_at: "2026-12-07T03:00:00Z",
+            content: "<USER_REQUEST>\nTest Antigravity sync pipeline\n</USER_REQUEST>",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            source: "MODEL",
+            created_at: "2026-12-07T03:00:05Z",
+            content: "Antigravity sync pipeline works.",
+            tool_calls: [{ name: "edit_file", args: { Path: "/home/me/code/ag-demo/src/index.ts" } }],
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const first = await runSync({
+        repoPath: repo,
+        claudeRoot,
+        claudeDesktopRoots: [claudeDesktop],
+        vscodeRoot,
+        copilotCliRoot: copilotCli,
+        codexRoot,
+        antigravityRoots: [agRoot],
+      });
+      expect(first.newCount).toBe(3);
+
+      const idx = loadIndex(repo);
+      expect(Object.keys(idx.entries).sort()).toEqual([
+        "antigravity:ag222222-3333-4000-8000-000000000003",
+        "claude:abcd1234-1111-4000-8000-000000000001",
+        "copilot:cp111111-2222-4000-8000-000000000002",
+      ]);
+
+      const agMd = readFileSync(
+        join(repo, idx.entries["antigravity:ag222222-3333-4000-8000-000000000003"]!.relativePath),
+        "utf8",
+      );
+      expect(agMd).toContain("tool: antigravity");
+      expect(agMd).toContain("/home/me/code/ag-demo/src/index.ts");
+
+      // Fallback pseudo-project labels must not pass isRealProjectPath into digest
+      const { isRealProjectPath } = await import("../../src/digest/project-filter.js");
+      expect(isRealProjectPath("claude-desktop")).toBe(false);
+      expect(isRealProjectPath("outside-of-project")).toBe(false);
+
+      // Idempotent second run
+      const second = await runSync({
+        repoPath: repo,
+        claudeRoot,
+        claudeDesktopRoots: [claudeDesktop],
+        vscodeRoot,
+        copilotCliRoot: copilotCli,
+        codexRoot,
+        antigravityRoots: [agRoot],
+      });
+      expect(second.newCount).toBe(0);
+      expect(second.skippedCount).toBe(3);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!hasNodeSqlite)("never overwrites a previously synced Codex rollout render when the rollout is pruned and SQLite still holds the thread", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "memarium-codex-protect-"));
+    try {
+      const { execFileSync } = await import("node:child_process");
+      const repo = join(sandbox, "repo");
+      const claudeRoot = join(sandbox, "claude");
+      const vscodeRoot = join(sandbox, "vscode");
+      const codexRoot = join(sandbox, "codex");
+      const sessDir = join(codexRoot, "sessions", "2026", "09", "01");
+      mkdirSync(sessDir, { recursive: true });
+
+      const threadId = "019f0000-aaaa-7000-8000-111122223333";
+      const rolloutPath = join(sessDir, `rollout-${threadId}.jsonl`);
+      writeFileSync(
+        rolloutPath,
+        [
+          JSON.stringify({
+            timestamp: "2026-09-01T10:00:00Z",
+            type: "session_meta",
+            payload: { id: threadId, cwd: "/home/me/code/demo", originator: "codex-tui", source: "cli" },
+          }),
+          JSON.stringify({
+            timestamp: "2026-09-01T10:00:01Z",
+            type: "event_msg",
+            payload: { type: "user_message", message: "High fidelity rollout prompt" },
+          }),
+          JSON.stringify({
+            timestamp: "2026-09-01T10:00:02Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "High fidelity rollout reply with complete details." },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      // Seed SQLite with a lossy copy of the same thread
+      const esc = (s: string) => `'${s.replace(/'/g, "''")}'`;
+      execFileSync("sqlite3", [
+        join(codexRoot, "state_5.sqlite"),
+        `CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, source TEXT, cwd TEXT, title TEXT, originator TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, attached_thread_parent_id TEXT);
+         INSERT INTO threads VALUES (${esc(threadId)}, ${esc(rolloutPath)}, 1788256800, 1788256810, 'cli', '/home/me/code/demo', 'Lossy SQLite copy', NULL, 1788256800000, 1788256810000, NULL);`,
+      ]);
+      execFileSync("sqlite3", [
+        join(codexRoot, "thread_history_1.sqlite"),
+        `CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT, item_type TEXT);
+         INSERT INTO thread_items VALUES (${esc(threadId)}, 't1', 'u1', 1, 1788256801000, ${esc(JSON.stringify({ type: "userMessage", id: "u1", content: [{ type: "text", text: "Lossy sqlite prompt" }] }))}, 'userMessage');`,
+      ]);
+
+      // First sync: captures high-fidelity rollout
+      const first = await runSync({ repoPath: repo, claudeRoot, vscodeRoot, codexRoot });
+      expect(first.newCount).toBe(1);
+      const beforeEntry = loadIndex(repo).entries[`codex:${threadId}`]!;
+      expect(beforeEntry.sourcePath).toBe(rolloutPath);
+      const beforeMd = readFileSync(join(repo, beforeEntry.relativePath), "utf8");
+      expect(beforeMd).toContain("High fidelity rollout reply with complete details.");
+
+      // Codex prunes rollout file from disk
+      rmSync(rolloutPath);
+
+      // Second sync: SQLite fallback MUST NOT overwrite the existing rollout render
+      const second = await runSync({ repoPath: repo, claudeRoot, vscodeRoot, codexRoot });
+      expect(second.newCount).toBe(0);
+      const afterEntry = loadIndex(repo).entries[`codex:${threadId}`]!;
+      expect(afterEntry.sourcePath).toBe(rolloutPath);
+      expect(readFileSync(join(repo, afterEntry.relativePath), "utf8")).toBe(beforeMd);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
   });
 });

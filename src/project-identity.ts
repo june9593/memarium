@@ -123,6 +123,9 @@ export function resolveProjectIdSync(
   cwdOrRoot: string,
   getRemote: (dir: string) => string | null = defaultGetRemoteSync,
 ): ProjectIdentity {
+  if (!cwdOrRoot || !cwdOrRoot.trim()) {
+    return { slug: "root", source: "path", canonical: null };
+  }
   let remote: string | null = null;
   try { remote = getRemote(cwdOrRoot); } catch { remote = null; }
   const slug = projectSlugFromRemote(remote);

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import {
   cpSync,
   mkdtempSync,
@@ -467,5 +468,161 @@ describe("CodexAdapter parsing", () => {
     );
     const session = parseCodexJsonl(source, content, new Map(), Date.parse("2026-01-01T00:00:00Z"));
     expect(session.messages[0]!.text).toBe("Explain why </section> is valid HTML.");
+  });
+});
+
+const hasNodeSqlite = (() => {
+  try {
+    const mod = createRequire(import.meta.url)("node:sqlite");
+    return typeof mod?.DatabaseSync === "function";
+  } catch {
+    return false;
+  }
+})();
+
+describe.skipIf(!hasNodeSqlite)("CodexAdapter — SQLite fallback recovery", () => {
+  function seedCodexSqlite(root: string): void {
+    const stateDb = join(root, "state_5.sqlite");
+    const historyDb = join(root, "thread_history_1.sqlite");
+    const esc = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+    execFileSync("sqlite3", [
+      stateDb,
+      [
+        `CREATE TABLE threads (
+          id TEXT PRIMARY KEY,
+          rollout_path TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          cwd TEXT NOT NULL,
+          title TEXT NOT NULL,
+          originator TEXT,
+          created_at_ms INTEGER,
+          updated_at_ms INTEGER,
+          attached_thread_parent_id TEXT
+        );`,
+        `CREATE TABLE thread_spawn_edges (
+          parent_thread_id TEXT NOT NULL,
+          child_thread_id TEXT NOT NULL PRIMARY KEY,
+          status TEXT NOT NULL
+        );`,
+        // 1. CLI session whose rollout file was pruned from disk -> must recover
+        `INSERT INTO threads VALUES (${esc("019f0000-0001-7000-8000-000000000001")}, '/missing/rollout.jsonl', 1780678975, 1780679100, 'cli', '/home/test/code/cli-demo', 'Recovered CLI thread', NULL, 1780678975000, 1780679100000, NULL);`,
+        // 2. Rollout-present thread -> must be skipped by SQLite fallback (rollout wins)
+        `INSERT INTO threads VALUES (${esc("019f0000-1111-7000-8000-0000aaaabbbb")}, '/existing/rollout.jsonl', 1780678975, 1780679100, 'vscode', '/home/test/code/demo', 'Rollout wins', 'Codex Desktop', 1780678975000, 1780679100000, NULL);`,
+        // 3. Exec thread -> excluded
+        `INSERT INTO threads VALUES (${esc("019f0000-0002-7000-8000-000000000002")}, '/missing/exec.jsonl', 1780678975, 1780679100, 'exec', '/home/test/code/demo', 'Exec thread', 'codex_exec', 1780678975000, 1780679100000, NULL);`,
+        // 4. Subagent thread -> excluded
+        `INSERT INTO threads VALUES (${esc("019f0000-0003-7000-8000-000000000003")}, '/missing/sub.jsonl', 1780678975, 1780679100, '{"subagent":{"other":"guardian"}}', '/home/test/code/demo', 'Subagent thread', 'Codex Desktop', 1780678975000, 1780679100000, NULL);`,
+        // 5. Child in thread_spawn_edges -> excluded
+        `INSERT INTO threads VALUES (${esc("019f0000-0004-7000-8000-000000000004")}, '/missing/chld.jsonl', 1780678975, 1780679100, 'vscode', '/home/test/code/demo', 'Spawned child', 'Codex Desktop', 1780678975000, 1780679100000, NULL);`,
+        `INSERT INTO thread_spawn_edges VALUES (${esc("019f0000-0001-7000-8000-000000000001")}, ${esc("019f0000-0004-7000-8000-000000000004")}, 'completed');`,
+      ].join("\n"),
+    ]);
+
+    const cliId = "019f0000-0001-7000-8000-000000000001";
+    const items = [
+      {
+        ord: 1,
+        ts: 1780678975000,
+        type: "userMessage",
+        json: { type: "userMessage", id: "u1", content: [{ type: "text", text: "Check context window configuration in CLI." }] },
+      },
+      {
+        ord: 2,
+        ts: 1780678980000,
+        type: "reasoning",
+        json: { type: "reasoning", id: "r1", summary: ["Checking model config"], content: [] },
+      },
+      {
+        ord: 3,
+        ts: 1780678985000,
+        type: "commandExecution",
+        json: { type: "commandExecution", id: "cmd1", command: "git status", cwd: "/home/test/code/cli-demo", aggregatedOutput: "clean" },
+      },
+      {
+        ord: 4,
+        ts: 1780678990000,
+        type: "fileChange",
+        json: { type: "fileChange", id: "fc1", changes: [{ path: "/home/test/code/cli-demo/src/app.ts", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-a\n+b" }] },
+      },
+      {
+        ord: 5,
+        ts: 1780679000000,
+        type: "agentMessage",
+        json: { type: "agentMessage", id: "a1", text: "The CLI configuration looks valid." },
+      },
+    ];
+
+    execFileSync("sqlite3", [
+      historyDb,
+      [
+        `CREATE TABLE thread_items (
+          thread_id TEXT NOT NULL,
+          turn_id TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          rollout_ordinal INTEGER NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          item_json TEXT NOT NULL,
+          item_type TEXT NOT NULL
+        );`,
+        ...items.map(
+          (it) =>
+            `INSERT INTO thread_items VALUES (${esc(cliId)}, 'turn-1', ${esc(it.json.id)}, ${it.ord}, ${it.ts}, ${esc(JSON.stringify(it.json))}, ${esc(it.type)});`,
+        ),
+        `INSERT INTO thread_items VALUES ('019f0000-1111-7000-8000-0000aaaabbbb', 'turn-1', 'dup1', 1, 1780678975000, ${esc(JSON.stringify({ type: "userMessage", id: "dup1", content: [{ type: "text", text: "from sqlite" }] }))}, 'userMessage');`,
+      ].join("\n"),
+    ]);
+  }
+
+  it("recovers missing-rollout CLI threads from SQLite while keeping rollout priority and exclusions", async () => {
+    const root = makeRoot();
+    cpSync(fixturesDir, root, { recursive: true });
+    seedCodexSqlite(root);
+
+    const found = await discover(root);
+    const sessions = await Promise.all(found.map((d) => d.load()));
+    const byId = new Map(sessions.map((s) => [s.sessionId, s]));
+
+    // 4 rollout fixtures + 1 recovered SQLite CLI thread = 5
+    expect(found).toHaveLength(5);
+    expect(byId.has("019f0000-0001-7000-8000-000000000001")).toBe(true);
+    expect(byId.has("019f0000-0002-7000-8000-000000000002")).toBe(false);
+    expect(byId.has("019f0000-0003-7000-8000-000000000003")).toBe(false);
+    expect(byId.has("019f0000-0004-7000-8000-000000000004")).toBe(false);
+
+    // Rollout wins over SQLite for the duplicate id
+    const rolloutWin = byId.get("019f0000-1111-7000-8000-0000aaaabbbb")!;
+    expect(rolloutWin.sourcePath).toContain("rollout-desktop");
+
+    // Verify recovered SQLite CLI session fields
+    const cli = byId.get("019f0000-0001-7000-8000-000000000001")!;
+    expect(cli.tool).toBe("codex");
+    expect(cli.displayName).toBe("Recovered CLI thread");
+    expect(cli.project).toBe("code-cli-demo");
+    expect(cli.sourcePath).toBe(join(root, "thread_history_1.sqlite") + "#019f0000-0001-7000-8000-000000000001");
+    expect(cli.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual([
+      "Check context window configuration in CLI.",
+    ]);
+    const blocks = cli.messages.flatMap((m) => m.contentBlocks ?? []);
+    expect(blocks).toContainEqual({ type: "thinking", thinking: "Checking model config" });
+    expect(blocks).toContainEqual(expect.objectContaining({ type: "tool_use", name: "exec" }));
+    expect(blocks).toContainEqual(expect.objectContaining({ type: "tool_result", content: "clean" }));
+    expect(blocks).toContainEqual(expect.objectContaining({
+      type: "tool_use",
+      name: "apply_patch",
+      input: { patch: expect.stringContaining("*** Update File: /home/test/code/cli-demo/src/app.ts") },
+    }));
+  });
+
+  it("does not overwrite protected rollout IDs from SQLite when the rollout file is later pruned", async () => {
+    const root = makeRoot();
+    seedCodexSqlite(root);
+    const protectedIds = new Set(["019f0000-0001-7000-8000-000000000001"]);
+    const found = [];
+    for await (const d of new CodexAdapter(root, protectedIds).discover()) found.push(d);
+    const ids = (await Promise.all(found.map((d) => d.load()))).map((s) => s.sessionId);
+    expect(ids).not.toContain("019f0000-0001-7000-8000-000000000001");
   });
 });

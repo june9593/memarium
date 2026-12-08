@@ -6,6 +6,7 @@ import type { DiscoveredSession, SourceAdapter } from "./base.js";
 import type { ContentBlock, NormalizedSession, SessionMessage } from "../types.js";
 import { cachedProjectSlug } from "../project-identity.js";
 import { deriveSlug } from "../slug.js";
+import { withSqliteReadOnly, type SqliteRow } from "../sqlite-reader.js";
 
 interface CodexRecord {
   index: number;
@@ -95,7 +96,13 @@ const RESPONSE_TOOL_OUTPUTS = new Set([
 export class CodexAdapter implements SourceAdapter {
   readonly name = "codex" as const;
 
-  constructor(private readonly root: string = join(homedir(), ".codex")) {}
+  constructor(
+    private readonly root: string = join(homedir(), ".codex"),
+    /** Session IDs already synced from high-fidelity rollout JSONL files.
+     *  SQLite fallback MUST NOT overwrite these when Codex later prunes the
+     *  on-disk rollout file (SQLite history is lossy compared to rollout). */
+    private readonly protectedRolloutIds: ReadonlySet<string> = new Set(),
+  ) {}
 
   async *discover(): AsyncIterable<DiscoveredSession> {
     if (!existsSync(this.root)) return;
@@ -159,6 +166,13 @@ export class CodexAdapter implements SourceAdapter {
         ),
       };
     }
+
+    // Fallback: recover historical Codex CLI / Desktop threads whose rollout
+    // JSONL files have been rotated/pruned from disk AND that were never
+    // previously synced from a rollout JSONL (SQLite history is lossy compared
+    // to rollout, so existing rollout-sourced renders must never be overwritten).
+    const skipIds = new Set<string>([...selected.keys(), ...this.protectedRolloutIds]);
+    yield* discoverCodexSqliteFallback(this.root, skipIds, titleMap);
   }
 }
 
@@ -963,4 +977,429 @@ function emptySession(
     messages: [],
     sourcePath,
   };
+}
+
+interface SqliteCodexThread {
+  id: string;
+  cwd: string;
+  title: string;
+  source: string;
+  originator: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+interface SqliteCodexItemRow {
+  rolloutOrdinal: number;
+  createdAtMs: number;
+  itemType: string;
+  itemJson: string;
+}
+
+function findLatestVersionedSqlite(root: string, prefix: string): string | null {
+  if (!existsSync(root)) return null;
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const re = new RegExp(`^${prefix}_(\\d+)\\.sqlite$`);
+  let best: { ver: number; path: string } | null = null;
+  for (const e of entries) {
+    if (!e.isFile()) continue;
+    const m = re.exec(e.name);
+    if (!m) continue;
+    const ver = Number(m[1]);
+    if (!best || ver > best.ver) {
+      best = { ver, path: join(root, e.name) };
+    }
+  }
+  return best?.path ?? null;
+}
+
+async function* discoverCodexSqliteFallback(
+  root: string,
+  rolloutIds: ReadonlySet<string>,
+  titleMap: ReadonlyMap<string, string>,
+): AsyncIterable<DiscoveredSession> {
+  const statePath = findLatestVersionedSqlite(root, "state");
+  const historyPath = findLatestVersionedSqlite(root, "thread_history");
+  if (!statePath || !historyPath) return;
+
+  const stateResult = await withSqliteReadOnly(statePath, (query) => {
+    const cols = new Set(
+      query("PRAGMA table_info(threads)")
+        .map((r) => stringValue(r.name))
+        .filter(Boolean),
+    );
+    if (!cols.has("id")) return null;
+    const selectCols = [
+      "id",
+      cols.has("cwd") ? "cwd" : "'' AS cwd",
+      cols.has("title") ? "title" : "'' AS title",
+      cols.has("name") ? "name" : "'' AS name",
+      cols.has("source") ? "source" : "'' AS source",
+      cols.has("originator") ? "originator" : "'' AS originator",
+      cols.has("thread_source") ? "thread_source" : "'' AS thread_source",
+      cols.has("created_at") ? "created_at" : "0 AS created_at",
+      cols.has("updated_at") ? "updated_at" : "0 AS updated_at",
+      cols.has("created_at_ms") ? "created_at_ms" : "NULL AS created_at_ms",
+      cols.has("updated_at_ms") ? "updated_at_ms" : "NULL AS updated_at_ms",
+      cols.has("attached_thread_parent_id")
+        ? "attached_thread_parent_id"
+        : "NULL AS attached_thread_parent_id",
+    ];
+    const threads = query(`SELECT ${selectCols.join(", ")} FROM threads`);
+    const childIds = new Set<string>();
+    const hasEdges = query(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges'",
+    ).length > 0;
+    if (hasEdges) {
+      for (const row of query("SELECT child_thread_id FROM thread_spawn_edges")) {
+        const cid = stringValue(row.child_thread_id);
+        if (cid) childIds.add(cid);
+      }
+    }
+    return { threads, childIds };
+  }, { warnIfUnavailable: true });
+
+  if (!stateResult) return;
+
+  const eligible: SqliteCodexThread[] = [];
+  for (const row of stateResult.threads) {
+    const id = stringValue(row.id);
+    if (!id || rolloutIds.has(id) || stateResult.childIds.has(id)) continue;
+    if (stringValue(row.attached_thread_parent_id)) continue;
+
+    const rawSource = parseMaybeJson(row.source);
+    const rawThreadSource = parseMaybeJson(row.thread_source);
+    const header: CodexHeader = {
+      id,
+      cwd: stringValue(row.cwd),
+      originator: stringValue(row.originator),
+      source: rawSource,
+      threadSource: rawThreadSource,
+    };
+    if (shouldExclude(header)) continue;
+
+    const createdAtMs = pickEpochMs(row.created_at_ms, row.created_at);
+    const updatedAtMs = pickEpochMs(row.updated_at_ms, row.updated_at) || createdAtMs;
+    const title = usableTitle(stringValue(row.name)) || usableTitle(stringValue(row.title));
+    eligible.push({
+      id,
+      cwd: header.cwd,
+      title,
+      source: stringValue(row.source),
+      originator: header.originator,
+      createdAtMs,
+      updatedAtMs,
+    });
+  }
+
+  if (eligible.length === 0) return;
+
+  const itemsByThread = await withSqliteReadOnly(historyPath, (query) => {
+    const map = new Map<string, SqliteCodexItemRow[]>();
+    const hasItems = query(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='thread_items'",
+    ).length > 0;
+    if (!hasItems) return map;
+    const stmtSql =
+      "SELECT rollout_ordinal, created_at_ms, item_type, item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC, created_at_ms ASC";
+    for (const thread of eligible) {
+      let rows: SqliteRow[];
+      try {
+        rows = query(stmtSql, [thread.id]);
+      } catch {
+        continue;
+      }
+      if (rows.length === 0) continue;
+      map.set(
+        thread.id,
+        rows.map((r: SqliteRow) => ({
+          rolloutOrdinal: Number(r.rollout_ordinal ?? 0),
+          createdAtMs: Number(r.created_at_ms ?? 0),
+          itemType: stringValue(r.item_type),
+          itemJson: stringValue(r.item_json),
+        })),
+      );
+    }
+    return map;
+  });
+
+  if (!itemsByThread) return;
+
+  const fallbackFileMtime = sourceMtime(historyPath);
+  for (const thread of eligible.sort((a, b) => a.id.localeCompare(b.id))) {
+    const rows = itemsByThread.get(thread.id);
+    if (!rows || rows.length === 0) continue;
+
+    const indexedTitle = usableTitle(titleMap.get(thread.id) ?? "") || thread.title;
+    const hasher = createHash("sha256")
+      .update("codex-sqlite-v2\0")
+      .update(thread.id)
+      .update("\0")
+      .update(thread.cwd)
+      .update("\0")
+      .update(indexedTitle);
+    for (const row of rows) {
+      hasher.update("\0").update(row.itemJson);
+    }
+    const sha = hasher.digest("hex");
+    const mtimeMs = thread.updatedAtMs > 0 ? thread.updatedAtMs : fallbackFileMtime;
+    // Tag the per-thread id onto sourcePath (`<db>#<threadId>`) so orphan-index
+    // pruning can tell whether this specific thread still exists in SQLite
+    // rather than treating the shared database file as permanent proof of life.
+    const threadSourcePath = `${historyPath}#${thread.id}`;
+
+    yield {
+      sourcePath: threadSourcePath,
+      sourceMtimeMs: mtimeMs,
+      sourceSha256: sha,
+      load: async () => parseCodexSqliteThread(threadSourcePath, thread, rows, indexedTitle),
+    };
+  }
+}
+
+/** Check whether a virtual Codex SQLite `sourcePath` (`<dbPath>#<threadId>`)
+ *  still refers to an existing thread. Returns `true` when the database cannot
+ *  be opened (fail safe against pruning valid entries on transient lock/Node 20). */
+export async function codexSqliteSourceExists(sourcePath: string): Promise<boolean> {
+  const hashIdx = sourcePath.lastIndexOf("#");
+  if (hashIdx < 0) return existsSync(sourcePath);
+  const dbPath = sourcePath.slice(0, hashIdx);
+  const threadId = sourcePath.slice(hashIdx + 1);
+  if (!dbPath || !threadId) return false;
+  if (!existsSync(dbPath)) return false;
+
+  const statePath = findLatestVersionedSqlite(join(dbPath, ".."), "state");
+  if (statePath && existsSync(statePath)) {
+    const found = await withSqliteReadOnly(statePath, (query) => {
+      return query("SELECT 1 AS ok FROM threads WHERE id = ? LIMIT 1", [threadId]).length > 0;
+    });
+    if (found !== null) return found;
+  }
+
+  const foundInHistory = await withSqliteReadOnly(dbPath, (query) => {
+    return query("SELECT 1 AS ok FROM thread_items WHERE thread_id = ? LIMIT 1", [threadId]).length > 0;
+  });
+  return foundInHistory ?? true;
+}
+
+export function parseCodexSqliteThread(
+  sourcePath: string,
+  thread: SqliteCodexThread,
+  rows: SqliteCodexItemRow[],
+  preferredTitle = "",
+): NormalizedSession {
+  const messages: SessionMessage[] = [];
+  const timestamps: string[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    let item: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(row.itemJson);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      item = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const itemType = stringValue(item.type) || row.itemType;
+    const ts = row.createdAtMs > 0 && Number.isFinite(row.createdAtMs)
+      ? new Date(row.createdAtMs).toISOString()
+      : undefined;
+    if (ts) timestamps.push(ts);
+    const id = stringValue(item.id) || `codex-sqlite-${i}`;
+
+    if (itemType === "userMessage") {
+      const text = sanitizeCodexText(extractText(item.content));
+      if (!text) continue;
+      messages.push({
+        role: "user",
+        text,
+        timestamp: ts,
+        contentBlocks: [{ type: "text", text }],
+      });
+    } else if (itemType === "agentMessage") {
+      if (item.delivery !== undefined && item.delivery !== null) continue;
+      const text = sanitizeCodexText(stringValue(item.text) || extractText(item.content));
+      if (!text) continue;
+      messages.push({
+        role: "assistant",
+        text,
+        timestamp: ts,
+        contentBlocks: [{ type: "text", text }],
+      });
+    } else if (itemType === "plan") {
+      const text = sanitizeCodexText(stringValue(item.text));
+      if (!text) continue;
+      messages.push({
+        role: "assistant",
+        text,
+        timestamp: ts,
+        contentBlocks: [{ type: "text", text }],
+      });
+    } else if (itemType === "reasoning") {
+      const reasoning = reasoningText(item);
+      if (!reasoning) continue;
+      messages.push({
+        role: "assistant",
+        text: "",
+        reasoning,
+        timestamp: ts,
+        contentBlocks: [{ type: "thinking", thinking: reasoning }],
+      });
+    } else if (itemType === "commandExecution") {
+      const command = Array.isArray(item.command)
+        ? item.command.filter((p): p is string => typeof p === "string")
+        : stringValue(item.command);
+      const input = { cmd: command, cwd: stringValue(item.cwd) };
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name: "exec", input, id }],
+      });
+      const output =
+        item.aggregatedOutput ??
+        item.aggregated_output ??
+        item.formattedOutput ??
+        item.formatted_output ??
+        item.stdout ??
+        item.output;
+      if (output !== undefined && output !== null) {
+        messages.push({
+          role: "tool",
+          text: "",
+          timestamp: ts,
+          contentBlocks: [{ type: "tool_result", content: flattenToolOutput(output), toolUseId: id }],
+        });
+      }
+    } else if (itemType === "fileChange") {
+      const patch = formatFileChangesAsPatch(item.changes);
+      if (!patch) continue;
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name: "apply_patch", input: { patch }, id }],
+      });
+    } else if (itemType === "mcpToolCall") {
+      const server = stringValue(item.server);
+      const tool = stringValue(item.tool) || "tool";
+      const name = server ? `${server}.${tool}` : tool;
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name, input: item.arguments ?? {}, id }],
+      });
+      const output = item.result ?? item.error;
+      if (output !== undefined && output !== null) {
+        messages.push({
+          role: "tool",
+          text: "",
+          timestamp: ts,
+          contentBlocks: [{ type: "tool_result", content: flattenToolOutput(output), toolUseId: id }],
+        });
+      }
+    } else if (itemType === "webSearch") {
+      const input = item.action ?? { query: stringValue(item.query) };
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name: "web_search", input, id }],
+      });
+      if (item.results !== undefined && item.results !== null) {
+        messages.push({
+          role: "tool",
+          text: "",
+          timestamp: ts,
+          contentBlocks: [{ type: "tool_result", content: flattenToolOutput(item.results), toolUseId: id }],
+        });
+      }
+    } else if (itemType === "imageGeneration") {
+      const prompt = stringValue(item.revisedPrompt) || stringValue(item.revised_prompt);
+      messages.push({
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentBlocks: [{ type: "tool_use", name: "image_generation", input: prompt ? { prompt } : {}, id }],
+      });
+    } else if (itemType === "imageView") {
+      const path = stringValue(item.path);
+      if (path) {
+        messages.push({
+          role: "assistant",
+          text: "",
+          timestamp: ts,
+          contentBlocks: [{ type: "tool_use", name: "image_view", input: { path }, id }],
+        });
+      }
+    }
+  }
+
+  const shortId = shortCodexId(thread.id);
+  const startedAt =
+    (thread.createdAtMs > 0 ? new Date(thread.createdAtMs).toISOString() : undefined) ??
+    timestamps[0] ??
+    validMtime(thread.updatedAtMs);
+  const endedAt =
+    latestTimestamp(timestamps) ??
+    (thread.updatedAtMs > 0 ? new Date(thread.updatedAtMs).toISOString() : undefined) ??
+    startedAt;
+
+  const firstUser = messages.find((m) => m.role === "user")?.text ?? "";
+  const title = usableTitle(preferredTitle) || usableTitle(thread.title) || firstUser || shortId;
+  const { slug, display } = deriveSlug(title);
+
+  return {
+    tool: "codex",
+    sessionId: thread.id,
+    shortId,
+    project: cachedProjectSlug(thread.cwd),
+    projectRaw: thread.cwd,
+    startedAt,
+    endedAt,
+    nameSlug: slug,
+    displayName: display,
+    messages,
+    sourcePath,
+  };
+}
+
+function formatFileChangesAsPatch(changes: unknown): string {
+  if (!Array.isArray(changes) || changes.length === 0) return "";
+  const lines: string[] = [];
+  for (const ch of changes) {
+    if (!ch || typeof ch !== "object") continue;
+    const row = ch as Record<string, unknown>;
+    const path = stringValue(row.path);
+    if (!path) continue;
+    const kindObj = objectValue(row.kind);
+    const kindType = stringValue(kindObj.type).toLowerCase();
+    const header =
+      kindType === "add" ? `*** Add File: ${path}` :
+      kindType === "delete" ? `*** Delete File: ${path}` :
+      `*** Update File: ${path}`;
+    lines.push(header);
+    const diff = stringValue(row.diff);
+    if (diff) lines.push(diff);
+  }
+  return lines.join("\n");
+}
+
+function pickEpochMs(msVal: unknown, secVal: unknown): number {
+  const ms = Number(msVal);
+  if (Number.isFinite(ms) && ms > 0) return ms;
+  const sec = Number(secVal);
+  if (Number.isFinite(sec) && sec > 0) {
+    // Handle both seconds (10 digits) and milliseconds (13 digits).
+    return sec < 1e11 ? sec * 1000 : sec;
+  }
+  return 0;
 }

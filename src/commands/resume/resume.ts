@@ -80,15 +80,23 @@ export async function resumeCmd(opts: ResumeOptions): Promise<ResumeResult> {
   }
   const { entry, isOwn } = matches[0]!;
 
-  // 2. Validate cwd (after pathMap translation)
+  // 2. Validate cwd (after pathMap translation).
+  //    Workspace-less sessions (e.g. Claude Desktop Cowork without selected
+  //    folders, or Antigravity outside-of-project) carry `projectRaw: ""`.
+  //    Skip the strict cwd match for those and run from the caller's cwd.
   const pathMap = cfg.pathMap ?? {};
-  const expectedCwd = applyPathMap(entry.projectRaw, pathMap);
   const actualCwd = resolve(opts.cwd ?? process.cwd());
-  if (actualCwd !== expectedCwd) {
-    throw new Error(
-      `This session was for ${expectedCwd}\n` +
-      `cd there first:  cd ${expectedCwd}`,
-    );
+  let expectedCwd: string;
+  if (!entry.projectRaw || !entry.projectRaw.trim()) {
+    expectedCwd = actualCwd;
+  } else {
+    expectedCwd = applyPathMap(entry.projectRaw, pathMap);
+    if (actualCwd !== expectedCwd) {
+      throw new Error(
+        `This session was for ${expectedCwd}\n` +
+        `cd there first:  cd ${expectedCwd}`,
+      );
+    }
   }
 
   // 3. Locate context md (handle legacy .raw.json relativePath by falling back to .md)

@@ -14,8 +14,29 @@ const ASSISTANT_TEXT_MIN = 200;
 const GIT_NOTEWORTHY_RE = /\bgit\s+(commit|tag)\b/;
 
 /** Tools that materially mutate the repo. */
-const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"]);
-const SHELL_TOOLS = new Set(["Bash", "exec", "exec_command", "local_shell"]);
+const EDIT_TOOLS = new Set([
+  "Edit",
+  "Write",
+  "MultiEdit",
+  "NotebookEdit",
+  "apply_patch",
+  "edit_file",
+  "write_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write_to_file",
+  "edit",
+  "create",
+]);
+const SHELL_TOOLS = new Set([
+  "Bash",
+  "exec",
+  "exec_command",
+  "local_shell",
+  "run_command",
+  "bash",
+  "powershell",
+]);
 
 /**
  * Build an importance-based TOC. Tool-result-only turns are skipped; what
@@ -102,9 +123,9 @@ function computePreview(m: SessionMessage): string {
 }
 
 function readCommand(b: Extract<ContentBlock, { type: "tool_use" }>): string | null {
-  const input = b.input as { command?: unknown; cmd?: unknown } | null;
+  const input = b.input as { command?: unknown; cmd?: unknown; CommandLine?: unknown } | null;
   if (!input || typeof input !== "object") return null;
-  return commandText(input.command) ?? commandText(input.cmd);
+  return commandText(input.command) ?? commandText(input.cmd) ?? commandText(input.CommandLine);
 }
 
 function commandText(value: unknown): string | null {
@@ -128,9 +149,17 @@ function formatArg(value: string): string {
 }
 
 function readEditPath(b: Extract<ContentBlock, { type: "tool_use" }>): string | null {
-  const input = b.input as { file_path?: unknown; patch?: unknown } | null;
+  const input = b.input as {
+    file_path?: unknown;
+    path?: unknown;
+    Path?: unknown;
+    TargetFile?: unknown;
+    patch?: unknown;
+  } | null;
   if (!input || typeof input !== "object") return null;
-  if (typeof input.file_path === "string") return input.file_path;
+  for (const cand of [input.file_path, input.Path, input.TargetFile, input.path]) {
+    if (typeof cand === "string" && cand.length > 0) return cand;
+  }
   if (typeof input.patch !== "string") return null;
   return input.patch.match(/^\*\*\* (?:(?:Add|Update|Delete) File:|Move to:) (.+)$/m)?.[1]?.trim() ?? null;
 }
