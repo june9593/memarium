@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.18.0 — 2026-12-09
+
+### Sync sessions from more local tools
+
+- New sources: Claude Desktop Cowork sessions, GitHub Copilot CLI and VS Code
+  agent-host sessions (`~/.copilot/session-state/`), and Antigravity client and
+  CLI conversations. The index gains the `antigravity` tool
+  (`memarium list --tool antigravity`).
+- Codex threads whose rollout file was pruned are recovered from Codex's local
+  SQLite history. Recovery only adds threads that were never synced; a session
+  already rendered from its rollout file keeps that render. Recovered sessions
+  are pruned from the index once the thread is gone from Codex and its rendered
+  Markdown is removed.
+- SQLite-backed sources need Node.js 22.13+ (built-in `node:sqlite`); on older
+  Node, sync skips them with a one-line notice. Antigravity is skipped when its
+  conversation database is missing or unreadable, so subagent conversations are
+  never imported as sessions.
+- Subagent prompts in Copilot CLI sessions and runtime-injected rows in Claude
+  Desktop sessions are not rendered as user turns. Desktop prompts that were
+  queued but never run are kept.
+- `memarium resume` works for sessions without a workspace folder: it runs in
+  the current directory.
+- Project inference ignores paths inside the tools' own data directories and
+  never assigns `home` or `root`. Sessions without a project folder are filed
+  under `claude-desktop` or `outside-of-project`, which the digest treats as
+  pseudo-projects. An empty working directory now resolves to `root` instead of
+  the directory where sync runs.
+- Update the plugin together with this release: memarium-plugin 0.31.0 accepts
+  `antigravity` index entries and filters the new pseudo-projects.
+
 ## 0.17.7 — 2026-12-04
 
 ### Memarium's own output stays out of the rendered spool

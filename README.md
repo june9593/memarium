@@ -3,8 +3,8 @@
 Cross-device sync for your AI coding sessions.
 
 `memarium` is the npm CLI half of a two-package system. It collects
-Claude Code, VS Code Copilot Chat, Codex Desktop, and interactive Codex
-CLI sessions on every machine you use, pushes them to a private git repo,
+Claude Code, Claude Desktop, GitHub Copilot (VS Code Chat and CLI), Codex,
+and Antigravity sessions on every machine you use, pushes them to a private git repo,
 and lets you `resume` a session
 on a different laptop than where it started.
 
@@ -22,6 +22,8 @@ work on one machine. Install both if you want sync + digest.
 ## Install
 
 Requires Node.js 20+ and, for Git sync, Git 2.25+ (NUL-delimited staging pathspecs).
+Antigravity and Codex history recovery read SQLite databases and need Node.js
+22.13+ (built-in `node:sqlite`); on older Node, sync skips them with a notice.
 
 ```sh
 npm install -g memarium
@@ -49,10 +51,24 @@ memarium sync
 - Claude Code (`~/.claude/projects/`)
 - VS Code Copilot Chat (`workspaceStorage`)
 - Codex Desktop and interactive Codex CLI (`~/.codex/sessions/` and
-  `~/.codex/archived_sessions/`)
+  `~/.codex/archived_sessions/`). Threads whose rollout file Codex has pruned
+  are recovered from Codex's local SQLite history; a session already synced
+  from its rollout file is never replaced by the SQLite copy.
+- Claude Desktop Cowork sessions (`local-agent-mode-sessions/` in the Claude
+  app data directory)
+- GitHub Copilot CLI and VS Code agent-host sessions (`~/.copilot/session-state/`).
+  Background runs without a project directory are skipped.
+- Antigravity client and CLI (`~/.gemini/antigravity/`,
+  `~/.gemini/antigravity-cli/`). Subagent conversations are excluded; if the
+  conversation database is missing or unreadable, that source is skipped.
 
 `codex exec` batch runs and Codex's internal subagent/guardian child threads
-are intentionally excluded from the default sync corpus.
+are intentionally excluded from the default sync corpus, as are subagent
+prompts in Copilot CLI sessions.
+
+Sessions without a project folder are filed under `claude-desktop` or
+`outside-of-project`; the memarium plugin (0.31.0+) treats both as
+pseudo-projects and does not digest them.
 
 Rendered titles and filenames prefer the provider's own session name when
 available (`Copilot customTitle`, `Codex thread_name`), then fall back to the
